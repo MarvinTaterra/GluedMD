@@ -7,7 +7,10 @@
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/Kernel.h"
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 #include "internal/windowsExportGlued.h"
 
@@ -59,20 +62,41 @@ public:
     // Returns [zed, rct, nker, neff] for the biasIndex-th OPES bias.
     std::vector<double> getOPESMetrics(int biasIndex);
 
+    // Kernels deposited by the biasIndex-th OPES bias, merged ones included.
+    long long getNumOPESDeposits(int biasIndex);
+
+    // Rebuild the inner Context of the energy CV from the System's current forces.
+    void refreshEnergyCV();
+
     // Per-kernel σ for the biasIndex-th OPES bias (flat float vector
     // of length numKernels * numCVsBias, row-major: kernel index outer).
     std::vector<float> getKernelSigmas(int biasIndex);
 
 private:
+    // Create the inner Context of the energy CV (replacing an existing one).
+    void buildInnerContext();
+    void deleteInnerContext();
+    bool hasEnergyCV() const;
+    // Energy and forces for a Context on a platform without CV kernels, taken from the GPU
+    // Context that this Force was last evaluated in.
+    double mirrorLiveContext(OpenMM::ContextImpl& context, bool includeForces);
+
     const GluedForce& owner_;
+    // The owner's impl registry, shared so the destructor can unregister even
+    // if the owning Force was destroyed first (see GluedForce::impls_).
+    std::shared_ptr<std::set<GluedForceImpl*>> registry_;
     OpenMM::Kernel kernel_;
     OpenMM::ContextImpl* context_ = nullptr;
     long long lastStepIndex_ = -1;
+    bool evaluatesCVs_ = true;
+    // When and on which thread this impl last evaluated the force (for mirrorLiveContext).
+    unsigned long long evaluationSerial_ = 0;
+    std::thread::id evaluationThread_;
 
     // CV_ENERGY (OPES multithermal): a linked inner Context holding a clone of the
-    // System's forces EXCEPT this GluedForce, used to evaluate the unbiased total PE
-    // U and forces F. Owned here; created lazily in initialize() only if an energy CV
-    // is present. (ATMForce/CustomCVForce pattern.)
+    // System's forces EXCEPT GluedForces, used to evaluate the unbiased total PE
+    // U and forces F. Owned here; created only if an energy CV is present.
+    // (ATMForce/CustomCVForce pattern.)
     OpenMM::System* innerSystem_ = nullptr;
     OpenMM::Integrator* innerIntegrator_ = nullptr;
     OpenMM::Context* innerContext_ = nullptr;

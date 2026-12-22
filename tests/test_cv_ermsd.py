@@ -16,7 +16,7 @@ import openmm as mm
 import gluedplugin as gp
 
 TOL_CV = 1e-4
-TOL_F  = 5e-3   # loose: centroid-only approximation has O(1%) error
+TOL_F  = 5e-3   # the kernel evaluates in single precision
 
 # ---------------------------------------------------------------------------
 # Bottaro (2014) eRMSD Python reference
@@ -242,10 +242,14 @@ def test_two_ermsd_cvs(platform):
 
 
 def test_numerical_gradient(platform):
-    """Finite-difference check of eRMSD centroid-only gradient.
+    """Finite-difference check of the eRMSD gradient.
 
-    Perturbs all 3 atoms of a residue simultaneously (pure centroid shift).
-    The FD gradient from the Python reference tests the centroid-only derivative.
+    (1) Rigid translation of a residue: the sum of the three atomic gradients
+        must equal the finite difference for moving all three atoms together.
+    (2) Every atom and Cartesian component individually. This is the part that
+        exercises the rotation of each residue's local frame: a gradient that
+        only moves the centroids (as the kernel once did) passes (1) but is
+        wrong by about 100% here.
     """
     rng = random.Random(123)
     N = 3
@@ -296,8 +300,7 @@ def test_numerical_gradient(platform):
             ctx.setPositions(positions)
             state = ctx.getState(getForces=True)
             raw = state.getForces(asNumpy=False)
-            f_per_atom = -raw[a0][ci].value_in_unit(unit)
-            f_centroid = 3.0 * f_per_atom
+            f_centroid = sum(-raw[a0 + m][ci].value_in_unit(unit) for m in range(3))
 
             err = abs(fd_centroid - f_centroid)
             if err > max_err:
@@ -305,7 +308,27 @@ def test_numerical_gradient(platform):
 
     assert max_err < TOL_F, \
         f"eRMSD centroid gradient max error {max_err:.2e} > {TOL_F}"
-    print(f"  test_numerical_gradient: OK  (max_err={max_err:.2e})")
+
+    ctx.setPositions(positions)
+    raw = ctx.getState(getForces=True).getForces(asNumpy=False)
+    max_atom_err = 0.0
+    max_grad = 0.0
+    for ai in range(9):
+        for ci in range(3):
+            pos_p = [list(p) for p in positions]
+            pos_m = [list(p) for p in positions]
+            pos_p[ai][ci] += h
+            pos_m[ai][ci] -= h
+            fd = (_ermsd_ref(pos_p, atoms, N, ref_gvecs)
+                  - _ermsd_ref(pos_m, atoms, N, ref_gvecs)) / (2*h)
+            ana = -raw[ai][ci].value_in_unit(unit)
+            max_atom_err = max(max_atom_err, abs(fd - ana))
+            max_grad = max(max_grad, abs(fd))
+    assert max_grad > 0.1, f"test geometry has no gradient to check (max {max_grad:.2e})"
+    assert max_atom_err < 1e-3 * max(1.0, max_grad), \
+        f"eRMSD per-atom gradient max error {max_atom_err:.2e} (max |grad| {max_grad:.2e})"
+    print(f"  test_numerical_gradient: OK  (centroid err={max_err:.2e}, "
+          f"per-atom err={max_atom_err:.2e}, max |grad|={max_grad:.2e})")
 
 
 if __name__ == "__main__":

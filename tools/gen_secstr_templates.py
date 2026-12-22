@@ -2,14 +2,46 @@
 """
 gen_secstr_templates.py — Generate secondary structure reference templates.
 
-Derives coordinates independently from:
+Alpha helix: built from ideal geometry.
   - Engh & Huber (1991) Acta Cryst. A47:392 — ideal bond geometry
   - Pauling & Corey (1951) Proc. Natl. Acad. Sci. — backbone dihedrals
   - NERF algorithm, Parsons et al. (2005) J. Comput. Chem. 26:1063
 
+Beta sheets: averaged from crystal structures. A pair of ideal, untwisted strands
+is not a usable reference, because what identifies a sheet window is how the two
+strands are paired: which residues face each other, which carbonyl points at which
+amide, and the twist. This script therefore collects every pair of three-residue
+strands with the defining hydrogen-bond pattern from a set of high-resolution PDB
+entries (PDB coordinate files are in the public domain, CC0) and averages them after
+optimal superposition.
+
+  Antiparallel (strands a = i,i+1,i+2 and b = j,j+1,j+2, running in opposite
+  directions): residue i pairs with j+2 and i+2 with j, both through two hydrogen
+  bonds (N-H..O and O..H-N); the central pair i+1/j+1 is not hydrogen-bonded.
+      N(i)..O(j+2)  N(j+2)..O(i)  N(i+2)..O(j)  N(j)..O(i+2)
+  Parallel (strands running in the same direction): residue j+1 is bonded to both
+  neighbours i and i+2 of the opposite residue.
+      N(j+1)..O(i)  N(i+2)..O(j+1)
+  The strands of a parallel pair are not equivalent, so there are two references:
+  the second one is the first with the two strands exchanged.
+
+Usage:
+  python tools/gen_secstr_templates.py PDB_DIR [--download]
+
+PDB_DIR must hold the entries listed in SHEET_PDB_IDS as <ID>.pdb; --download fetches
+missing ones from files.rcsb.org.
+
 Atom order per residue: N, CA, CB, C, O  (5 atoms × 6 residues = 30 per window).
-Output: C++ float literals (nm, centred to origin) ready for CommonGluedKernels.cpp.
+Glycine has no CB, so windows with a glycine are not used for the averages.
+Output: C++ float literals (nm, centred to origin) for CommonGluedKernels.cpp and
+the same tables for tests/test_cv_secondary_structure.py.
 """
+
+import argparse
+import glob
+import os
+import re
+import sys
 
 import numpy as np
 
@@ -123,83 +155,146 @@ def centre_and_nm(atoms_ang):
 
 
 # ---------------------------------------------------------------------------
-# Build antiparallel beta sheet
+# Beta sheets: averages over crystal structures
 # ---------------------------------------------------------------------------
-def build_antibeta(phi_deg=-139.0, psi_deg=135.0):
+SHEET_PDB_IDS = """
+1AKE 1AMM 1BKR 1CSP 1CZF 1EDG 1FLV 1FNA 1GCI 1HOE 1IFC 1IGD 1JBC 1LAM
+1NLS 1PGB 1PLC 1QYS 1RCF 1SHG 1TEN 1THW 1TTA 1UBQ 1WIT 1XNB 1YPI 2CTX
+2PTN 2RHE 3CHY 3LZT 4FXN 5P21
+""".split()
+
+BACKBONE = ("N", "CA", "CB", "C", "O")
+MAX_RESOLUTION = 2.0        # Angstroms
+HBOND = (2.5, 3.4)          # N..O distance range counted as a hydrogen bond, Angstroms
+BOND_CUTOFF = 1.7           # template pairs closer than this are covalently bonded
+
+
+def read_first_chain(path):
+    """{residue number: {atom name: xyz}} for the first protein chain of a PDB file.
+
+    Only one chain is used, because the copies in an asymmetric unit are not
+    independent observations. Returns None when the entry has no resolution or
+    a resolution worse than MAX_RESOLUTION.
     """
-    Two 3-residue beta strands, antiparallel.
-    Strand 1 runs +x; strand 2 runs -x at ~4.7 Å interstrand distance (+z).
-    Returns 30-atom list [strand1 (15 atoms), strand2 (15 atoms)].
-    """
-    N1, CA1, CB1, C1, O1 = build_strand(3, phi_deg, psi_deg)
-    N2, CA2, CB2, C2, O2 = build_strand(3, phi_deg, psi_deg)
-
-    # Flip strand 2: reverse residue order and mirror the strand direction
-    # For antiparallel: strand 2 runs in the -x direction relative to strand 1.
-    # Reflect x-coordinate and reverse residue list.
-    def flip_x(lst):
-        flipped = [np.array([-a[0], a[1], a[2]]) for a in lst]
-        return flipped[::-1]
-
-    N2  = flip_x(N2);  CA2 = flip_x(CA2);  CB2 = flip_x(CB2)
-    C2  = flip_x(C2);  O2  = flip_x(O2)
-
-    # Translate strand 2 in z by the interstrand spacing.
-    # Antiparallel beta: CA-CA interstrand ~4.72 Å (Pauling & Corey 1951).
-    dz = 4.72  # Angstroms
-
-    # Align strand 2 centroids in x and y, offset in z only.
-    c1_xy = centroid(interleave(N1, CA1, CB1, C1, O1))
-    c2_xy = centroid(interleave(N2, CA2, CB2, C2, O2))
-    shift = np.array([c1_xy[0] - c2_xy[0], c1_xy[1] - c2_xy[1], dz])
-
-    N2  = [a + shift for a in N2];  CA2 = [a + shift for a in CA2]
-    CB2 = [a + shift for a in CB2]; C2  = [a + shift for a in C2]
-    O2  = [a + shift for a in O2]
-
-    atoms = interleave(N1, CA1, CB1, C1, O1) + interleave(N2, CA2, CB2, C2, O2)
-    return centre_and_nm(atoms)
+    with open(path) as fh:
+        text = fh.read()
+    m = re.search(r"REMARK   2 RESOLUTION\.\s+([\d.]+)", text)
+    if m is None or float(m.group(1)) > MAX_RESOLUTION:
+        return None
+    chains = {}
+    for line in text.splitlines():
+        if line.startswith("ENDMDL"):
+            break
+        if (line.startswith("ATOM") and line[16] in " A" and line[26] == " "
+                and line[12:16].strip() in BACKBONE):
+            chains.setdefault(line[21], {}).setdefault(int(line[22:26]), {})[
+                line[12:16].strip()] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+    return chains[sorted(chains)[0]] if chains else None
 
 
-# ---------------------------------------------------------------------------
-# Build parallel beta sheet
-# ---------------------------------------------------------------------------
-def build_parabeta(phi_deg=-119.0, psi_deg=113.0):
-    """
-    Two 3-residue beta strands, parallel, at ~4.85 Å interstrand distance.
-    Returns two 30-atom templates (template1 and template2); parallel beta requires two H-bond register templates.
-    """
-    N1, CA1, CB1, C1, O1 = build_strand(3, phi_deg, psi_deg)
-    N2, CA2, CB2, C2, O2 = build_strand(3, phi_deg, psi_deg)
+def three_residue_strands(residues):
+    """All runs of three bonded residues with complete backbones: (first residue, 15x3)."""
+    full = {r: np.array([atoms[a] for a in BACKBONE])
+            for r, atoms in residues.items() if all(a in atoms for a in BACKBONE)}
 
-    # Parallel: strand 2 runs in the same direction (+x) as strand 1.
-    # Translate strand 2 in z by ~4.85 Å (Pauling & Corey 1951).
-    dz = 4.85  # Angstroms
+    def bonded(r):
+        return (r in full and r + 1 in full
+                and np.linalg.norm(full[r][3] - full[r + 1][0]) < 1.5)
 
-    c1_xy = centroid(interleave(N1, CA1, CB1, C1, O1))
-    c2_xy = centroid(interleave(N2, CA2, CB2, C2, O2))
-    shift = np.array([c1_xy[0] - c2_xy[0], c1_xy[1] - c2_xy[1], dz])
+    return [(r, np.concatenate([full[r], full[r + 1], full[r + 2]]))
+            for r in sorted(full) if bonded(r) and bonded(r + 1)]
 
-    N2  = [a + shift for a in N2];  CA2 = [a + shift for a in CA2]
-    CB2 = [a + shift for a in CB2]; C2  = [a + shift for a in C2]
-    O2  = [a + shift for a in O2]
 
-    atoms = interleave(N1, CA1, CB1, C1, O1) + interleave(N2, CA2, CB2, C2, O2)
-    tmpl1 = centre_and_nm(atoms)
+def sheet_windows(pdb_dir):
+    """Strand pairs with the antiparallel and with the parallel hydrogen-bond pattern."""
+    anti, para = [], []
+    for path in sorted(glob.glob(os.path.join(pdb_dir, "*.pdb"))):
+        residues = read_first_chain(path)
+        strands = three_residue_strands(residues) if residues else []
+        if not strands:
+            continue
+        first = [r for r, _ in strands]
+        X = np.array([x for _, x in strands])
+        N, O, CA = X[:, [0, 5, 10]], X[:, [4, 9, 14]], X[:, [1, 6, 11]]
+        # no[a, b, p, q]: N of residue p of strand a to O of residue q of strand b
+        no = np.linalg.norm(N[:, None, :, None] - O[None, :, None, :], axis=-1)
+        hb = (no > HBOND[0]) & (no < HBOND[1])
+        for a in range(len(X)):
+            for b in range(len(X)):
+                if abs(first[a] - first[b]) < 4:
+                    continue
+                # Both strand orders are kept, which makes the average symmetric
+                # under exchange of the two (equivalent) strands.
+                if hb[a, b, 0, 2] and hb[b, a, 2, 0] and hb[a, b, 2, 0] and hb[b, a, 0, 2]:
+                    anti.append(np.concatenate([X[a], X[b]]))
+                if (hb[b, a, 1, 0] and hb[a, b, 2, 1]
+                        and np.linalg.norm(CA[a, 0] - CA[b, 0]) < 6.5
+                        and np.linalg.norm(CA[a, 2] - CA[b, 2]) < 6.5):
+                    para.append(np.concatenate([X[a], X[b]]))
+    return np.array(anti), np.array(para)
 
-    # Template 2: shift both strands by half a residue (register shift).
-    # Pauling & Corey parallel beta has two distinct H-bond registers.
-    # Second template: strand 2 shifted by ~3.4 Å (rise per residue) in x.
-    N2b  = [a + np.array([3.4, 0.0, 0.0]) for a in N2]
-    CA2b = [a + np.array([3.4, 0.0, 0.0]) for a in CA2]
-    CB2b = [a + np.array([3.4, 0.0, 0.0]) for a in CB2]
-    C2b  = [a + np.array([3.4, 0.0, 0.0]) for a in C2]
-    O2b  = [a + np.array([3.4, 0.0, 0.0]) for a in O2]
 
-    atoms2 = interleave(N1, CA1, CB1, C1, O1) + interleave(N2b, CA2b, CB2b, C2b, O2b)
-    tmpl2 = centre_and_nm(atoms2)
+def superpose(x, y):
+    """x moved onto y (centred) by the optimal proper rotation (Kabsch)."""
+    a, b = x - x.mean(0), y - y.mean(0)
+    U, _, Vt = np.linalg.svd(a.T @ b)
+    return a @ U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
 
-    return tmpl1, tmpl2
+
+def average_structure(windows):
+    mean = windows[0] - windows[0].mean(0)
+    for _ in range(200):
+        new = np.mean([superpose(w, mean) for w in windows], axis=0)
+        new -= new.mean(0)
+        converged = np.abs(new - mean).max() < 1e-10
+        mean = new
+        if converged:
+            break
+    return mean
+
+
+def drmsd(x, ref):
+    i, j = np.triu_indices(len(ref), 1)
+    d_ref = np.linalg.norm(ref[i] - ref[j], axis=1)
+    keep = d_ref > BOND_CUTOFF
+    d = np.linalg.norm(x[i] - x[j], axis=1)
+    return np.sqrt(((d - d_ref)[keep] ** 2).mean())
+
+
+def sheet_template(windows, label):
+    """Average of the windows; windows further than 1 Angstrom from it are left out."""
+    mean = average_structure(windows)
+    kept = windows[np.array([drmsd(w, mean) for w in windows]) < 1.0]
+    mean = average_structure(kept)
+    # principal axes as coordinate axes, so the tables do not depend on the first window
+    _, _, Vt = np.linalg.svd(mean, full_matrices=False)
+    Vt[2] *= np.sign(np.linalg.det(Vt))
+    mean = mean @ Vt.T
+    dev = np.array([drmsd(w, mean) for w in kept])
+    print(f"# {label}: {len(kept)} of {len(windows)} windows, distance RMSD to the average "
+          f"{np.median(dev):.2f} A median, {dev.max():.2f} A maximum", file=sys.stderr)
+    return mean
+
+
+def build_sheets(pdb_dir):
+    """(antiparallel, parallel 1, parallel 2) as lists of 30 centred points in nm."""
+    anti, para = sheet_windows(pdb_dir)
+    if len(anti) < 50 or len(para) < 50:
+        sys.exit(f"only {len(anti)} antiparallel and {len(para)} parallel windows found in "
+                 f"{pdb_dir}; are all the entries of SHEET_PDB_IDS there?")
+    antibeta = sheet_template(anti, "antiparallel (each pair counted in both strand orders)")
+    parabeta1 = sheet_template(para, "parallel")
+    parabeta2 = np.concatenate([parabeta1[15:], parabeta1[:15]])
+    return tuple(centre_and_nm(list(t)) for t in (antibeta, parabeta1, parabeta2))
+
+
+def download_missing(pdb_dir):
+    from urllib.request import urlretrieve
+    os.makedirs(pdb_dir, exist_ok=True)
+    for pdb_id in SHEET_PDB_IDS:
+        path = os.path.join(pdb_dir, pdb_id + ".pdb")
+        if not os.path.exists(path):
+            urlretrieve(f"https://files.rcsb.org/download/{pdb_id}.pdb", path)
 
 
 # ---------------------------------------------------------------------------
@@ -227,71 +322,27 @@ def fmt_python(atoms, name):
 # Main
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Generate the secondary structure templates.")
+    ap.add_argument("pdb_dir", help="directory with the PDB entries of SHEET_PDB_IDS")
+    ap.add_argument("--download", action="store_true", help="fetch missing entries from RCSB")
+    args = ap.parse_args()
+    if args.download:
+        download_missing(args.pdb_dir)
+
     # Alpha helix: 6 consecutive residues, phi=-57, psi=-47 (Pauling & Corey 1951)
-    N_a, CA_a, CB_a, C_a, O_a = build_strand(6, -57.0, -47.0)
-    alpha_atoms_ang = interleave(N_a, CA_a, CB_a, C_a, O_a)
-    alpha = centre_and_nm(alpha_atoms_ang)
+    alpha = centre_and_nm(interleave(*build_strand(6, -57.0, -47.0)))
+    antibeta, parabeta1, parabeta2 = build_sheets(args.pdb_dir)
 
-    # Anti-parallel beta: phi=-139, psi=135 (Pauling & Corey 1951)
-    antibeta = build_antibeta(-139.0, 135.0)
-
-    # Parallel beta: phi=-119, psi=113 (Pauling & Corey 1951)
-    parabeta1, parabeta2 = build_parabeta(-119.0, 113.0)
-
-    print("=" * 70)
-    print("C++ float literals (for CommonGluedKernels.cpp)")
-    print("=" * 70)
+    print("// ---- C++ (platforms/common/src/CommonGluedKernels.cpp) ----")
+    print(fmt_cpp(alpha, "tx1", "ty1", "tz1", "Alpha helix"))
     print()
-    print(fmt_cpp(alpha,    "tx1", "ty1", "tz1",
-                  "Alpha helix — Engh&Huber (1991) geometry, Pauling&Corey phi=-57,psi=-47"))
+    print(fmt_cpp(antibeta, "tx1", "ty1", "tz1", "Antiparallel beta sheet"))
     print()
-    print(fmt_cpp(antibeta, "tx1", "ty1", "tz1",
-                  "Antiparallel beta — Engh&Huber (1991) geometry, Pauling&Corey phi=-139,psi=135"))
+    print(fmt_cpp(parabeta1, "tx1", "ty1", "tz1", "Parallel beta sheet, reference 1"))
     print()
-    print(fmt_cpp(parabeta1, "tx1", "ty1", "tz1",
-                  "Parallel beta template 1 — Engh&Huber (1991) geometry, Pauling&Corey phi=-119,psi=113"))
+    print(fmt_cpp(parabeta2, "tx2", "ty2", "tz2", "Parallel beta sheet, reference 2"))
     print()
-    print(fmt_cpp(parabeta2, "tx2", "ty2", "tz2",
-                  "Parallel beta template 2 — Engh&Huber (1991) geometry, register-shifted"))
-    print()
-    print("=" * 70)
-    print("Python lists (for test_cv_secondary_structure.py)")
-    print("=" * 70)
-    print()
-    print(fmt_python(alpha,    "ALPHA_TEMPLATE"))
-    print()
-    print(fmt_python(antibeta, "ANTIBETA_TEMPLATE"))
-    print()
-    print(fmt_python(parabeta1, "PARABETA_TEMPLATE1"))
-    print()
-    print(fmt_python(parabeta2, "PARABETA_TEMPLATE2"))
-
-    # Sanity checks
-    print()
-    print("Sanity checks:")
-    for name, atoms in [("alpha", alpha), ("antibeta", antibeta),
-                         ("parabeta1", parabeta1), ("parabeta2", parabeta2)]:
-        cx = sum(a[0] for a in atoms) / 30
-        cy = sum(a[1] for a in atoms) / 30
-        cz = sum(a[2] for a in atoms) / 30
-        rms_size = np.sqrt(sum(sum(a[k]**2 for k in range(3)) for a in atoms) / 30)
-        print(f"  {name}: centroid=({cx:.2e},{cy:.2e},{cz:.2e}), RMS_size={rms_size:.4f} nm")
-
-    # Verify alpha helix geometry: check CA-CA distance between consecutive residues
-    print()
-    print("Alpha helix CA-CA distances (should be ~0.35 nm for helix rise):")
-    for i in range(5):
-        ca_i  = np.array(alpha[i*5 + 1])  # CA is atom index 1 in each residue
-        ca_ip1 = np.array(alpha[(i+1)*5 + 1])
-        d = np.linalg.norm(ca_ip1 - ca_i)
-        print(f"  CA{i+1}-CA{i+2}: {d:.4f} nm")
-
-    print()
-    print("Beta strand rise per residue (CA-CA within strand 1):")
-    for name, atoms in [("antibeta", antibeta), ("parabeta1", parabeta1)]:
-        ca0 = np.array(atoms[1])
-        ca1 = np.array(atoms[6])
-        ca2 = np.array(atoms[11])
-        d01 = np.linalg.norm(ca1 - ca0)
-        d12 = np.linalg.norm(ca2 - ca1)
-        print(f"  {name}: CA1-CA2={d01:.4f} nm, CA2-CA3={d12:.4f} nm (expect ~0.34 nm)")
+    print("# ---- Python (tests/test_cv_secondary_structure.py) ----")
+    for atoms, name in ((alpha, "ALPHA_TEMPLATE"), (antibeta, "ANTIBETA_TEMPLATE"),
+                        (parabeta1, "PARABETA_TEMPLATE1"), (parabeta2, "PARABETA_TEMPLATE2")):
+        print(fmt_python(atoms, name))

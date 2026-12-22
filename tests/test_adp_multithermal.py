@@ -1,7 +1,7 @@
-"""End-to-end OPES multithermal validation on solvated alanine dipeptide.
+"""End-to-end OPES multithermal validation on solvated ACE-ALA-ALA-NME.
 
-Exercises the *entire* GPU-resident multithermal stack on a real production system
-(CHARMM36m, PME, H-bond constraints, TIP3P water):
+Exercises the *entire* GPU-resident multithermal stack on a solvated
+peptide (PME, constrained bonds to hydrogen, TIP3P water; see peptide_system.py):
 
   1. device-to-device CV_ENERGY — the energy CV value U equals the unbiased system PE
      computed by an independent context (validates the linked-inner-context path with
@@ -11,53 +11,27 @@ Exercises the *entire* GPU-resident multithermal stack on a real production syst
   4. reweighting back to target temperatures gives a sane Kish ESS.
 
 Run directly:  python tests/test_adp_multithermal.py
-Skips cleanly if the CHARMM-GUI ADP directory or a GPU platform is unavailable.
+Skips if neither CUDA nor OpenCL is available.
 """
 import os, sys, math
+import pytest
 import openmm as mm
 from openmm.unit import *
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(_REPO, "python"))   # locate glued.py pre-install
 import glued
+import gpu_platform
+import peptide_system
 
-_ADP  = os.path.join(_REPO, "adp", "charmm-gui-7782503285", "openmm")
-if not os.path.isdir(_ADP):
-    print(f"SKIP: ADP CHARMM-GUI directory not found: {_ADP}")
-    import pytest
-    pytest.skip("Optional CHARMM-GUI ADP dataset is unavailable", allow_module_level=True)
 
 # CV_ENERGY needs a device-resident inner context (CUDA/OpenCL only).
-def _platform():
-    for name in ("CUDA", "OpenCL"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            continue
-    return None
-_PLAT = _platform()
-if _PLAT is None:
-    print("SKIP: CV_ENERGY requires the CUDA or OpenCL platform.")
-    sys.exit(0)
 
-# ── Build the CHARMM36m solvated system ────────────────────────────────────
-sys.path.insert(0, _ADP)
-_prev = os.getcwd(); os.chdir(_ADP)
-from omm_readparams import read_top, read_crd, read_params, read_box
-from omm_vfswitch import vfswitch
-print("Building ADP system (CHARMM36m, PME, TIP3P) …", flush=True)
-_top    = read_top("step3_input.psf")
-_crd    = read_crd("step3_input.crd")
-_params = read_params("toppar.str")
-_top    = read_box(_top, "sysinfo.dat")
-_base   = _top.createSystem(_params, nonbondedMethod=mm.app.PME,
-                            nonbondedCutoff=1.2*nanometers,
-                            constraints=mm.app.HBonds,
-                            ewaldErrorTolerance=0.0005)
-_base   = vfswitch(_base, _top, type("_I", (), {"r_on": 1.0, "r_off": 1.2})())
-_SYS_XML = mm.XmlSerializer.serialize(_base)
-os.chdir(_prev)
-print(f"Platform: {_PLAT.getName()}   atoms: {_base.getNumParticles()}", flush=True)
+_PLAT = gpu_platform.require()
+
+pytestmark = pytest.mark.slow
+_SYS_XML, _START = peptide_system.load()
+print(f"Platform: {_PLAT.getName()}   atoms: {len(_START)}", flush=True)
 
 T0 = 300.0
 KJ = kilojoules_per_mole
@@ -65,7 +39,7 @@ KJ = kilojoules_per_mole
 # ── Minimize from the CRD positions ────────────────────────────────────────
 _msys = mm.XmlSerializer.deserialize(_SYS_XML)
 _mctx = mm.Context(_msys, mm.LangevinMiddleIntegrator(T0*kelvin, 1/picosecond, 0.002*picoseconds), _PLAT)
-_mctx.setPositions(_crd.positions)
+_mctx.setPositions(_START)
 mm.LocalEnergyMinimizer.minimize(_mctx, tolerance=10.0, maxIterations=2000)
 _st0 = _mctx.getState(getPositions=True)
 POS = _st0.getPositions()
@@ -83,7 +57,7 @@ def _ref_PE(positions, box):
     return c.getState(getEnergy=True).getPotentialEnergy().value_in_unit(KJ)
 
 
-def main():
+def test_multithermal_end_to_end():
     npass = 0
 
     # ---- 1. device CV_ENERGY value == unbiased system PE (PME + constraints) ----
@@ -167,4 +141,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    test_multithermal_end_to_end()

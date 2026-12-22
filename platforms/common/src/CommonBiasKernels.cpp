@@ -61,9 +61,24 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  idx < plan_.cellFirstCVIndex + plan_.numCellCVs;
  if (isVol || isCell || readOnly[idx])
  throw OpenMMException("GLUED: biasing a VOLUME/CELL CV is not supported (no "
- "virial/force path); these CVs are read-only — use them for monitoring only.");
+ "virial/force path). These CVs are read-only; use them for monitoring only.");
  }
  }
+
+ // Flag the CV values that live on a circle of length 2*pi: torsion angles and
+ // Cremer-Pople phase angles (component 1 of a five-ring, 2 of a six-ring).
+ vector<int> cvPeriodic(max(1, plan_.numCVs), 0);
+ for (int spec = 0, slot = 0; spec < force.getNumCollectiveVariableSpecs(); ++spec) {
+ int t; vector<int> atoms; vector<double> params;
+ force.getCollectiveVariableInfo(spec, t, atoms, params);
+ bool phaseAngle = t == GluedForce::CV_PUCKERING && params.size() > 1 &&
+ params[1] == (params[0] == 5 ? 1 : 2);
+ if (t == GluedForce::CV_DIHEDRAL || phaseAngle)
+ cvPeriodic[slot] = 1;
+ slot += (t == GluedForce::CV_PATH) ? 2 : 1;
+ }
+ plan_.cvPeriodic.initialize<int>(cc_, (int)cvPeriodic.size(), "cvPeriodic");
+ plan_.cvPeriodic.upload(cvPeriodic);
 
  // Reserve all bias vectors before the loop to prevent reallocation.
  // Reallocation would invalidate pointers stored in kernel addArg() calls.
@@ -128,14 +143,9 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  h.cvIdxGPU.upload(vector<int>(cvIndices.begin(), cvIndices.end()));
 
  // params layout: [k_0, s0_0, k_1, s0_1, ...]
- vector<float> pf;
- for (int d = 0; d < h.numCVsBias; d++) {
- pf.push_back((float)bParams[2*d]);
- pf.push_back((float)bParams[2*d + 1]);
- }
- h.params.initialize<float>(cc_, 2*h.numCVsBias,
+ h.params.initialize<double>(cc_, 2*h.numCVsBias,
  "harmBias_params_" + to_string(bIdx));
- h.params.upload(pf);
+ h.params.upload(vector<double>(bParams.begin(), bParams.begin() + 2*h.numCVsBias));
  h.biasEnergyIdx = biasEnergyCounter++;
 
  ComputeProgram hProg = cc_.compileProgram(kHarmonicKernelSrc, {});
@@ -147,9 +157,11 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  h.evalKernel->addArg(plan_.cvBiasGradients); // 4
  h.evalKernel->addArg(plan_.biasEnergies); // 5
  h.evalKernel->addArg(h.biasEnergyIdx); // 6
- // periodic flag (int_params[0]): wrap (s - s0) into the nearest image for periodic CVs
+ // periodic flag (int_params[0]): treat every CV of this bias as an angle. CVs that
+ // are known to be periodic (cvPeriodic) are always wrapped.
  int harmPeriodic = bIntParams.empty() ? 0 : bIntParams[0];
- h.evalKernel->addArg(harmPeriodic); // 7: periodic (was spare)
+ h.evalKernel->addArg(harmPeriodic); // 7
+ h.evalKernel->addArg(plan_.cvPeriodic); // 8
 
  } else if (bType == GluedForce::BIAS_MOVING_RESTRAINT) {
  movingRestraintBiases_.emplace_back();
@@ -178,7 +190,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mv.evalKernel->addArg(plan_.cvBiasGradients); // 6
  mv.evalKernel->addArg(plan_.biasEnergies); // 7
  mv.evalKernel->addArg(mv.biasEnergyIdx); // 8
- mv.evalKernel->addArg(); // 9: spare (8.5.1 fix)
+ mv.evalKernel->addArg(plan_.cvPeriodic); // 9
 
  } else if (bType == GluedForce::BIAS_ABMD) {
  abmdBiases_.emplace_back();
@@ -187,10 +199,10 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  a.cvIdxGlobal = cvIndices;
  int D = a.numCVsBias;
  a.rhoMinCPU.resize(D, -1.0); // -1 = sentinel: first call always updates
- vector<float> kappaVec(D);
+ vector<double> kappaVec(D);
  vector<double> toVec(D);
  for (int d = 0; d < D; d++) {
- kappaVec[d] = (float)bParams[2*d];
+ kappaVec[d] = bParams[2*d];
  toVec[d] = bParams[2*d + 1]; // target value TO
  }
  a.cvIdxGPU.initialize<int>(cc_, D, "abmd_cvIdx_" + to_string(bIdx));
@@ -199,7 +211,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  a.rhoMin.upload(a.rhoMinCPU);
  a.toGPU.initialize<double>(cc_, D, "abmd_to_" + to_string(bIdx));
  a.toGPU.upload(toVec);
- a.kappa.initialize<float>(cc_, D, "abmd_kappa_" + to_string(bIdx));
+ a.kappa.initialize<double>(cc_, D, "abmd_kappa_" + to_string(bIdx));
  a.kappa.upload(kappaVec);
  a.biasEnergyIdx = biasEnergyCounter++;
  ComputeProgram abmdProg = cc_.compileProgram(kABMDKernelSrc, {});
@@ -214,6 +226,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  a.evalKernel->addArg(plan_.biasEnergies); // 7
  a.evalKernel->addArg(a.biasEnergyIdx); // 8
  a.evalKernel->addArg(0); // 9: commitHistory
+ a.evalKernel->addArg(plan_.cvPeriodic); // 10
 
  } else if (bType == GluedForce::BIAS_METAD) {
  metaDGridBiases_.emplace_back();
@@ -546,8 +559,8 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  o.runningMeanGPU.upload(o.runningMean);
  o.runningM2GPU.initialize<double>(cc_, D, "opesBias_runM2_" + to_string(bIdx));
  o.runningM2GPU.upload(o.runningM2);
- o.nSamplesGPU.initialize<int>(cc_, 1, "opesBias_nSamp_" + to_string(bIdx));
- o.nSamplesGPU.upload(vector<int>{0});
+ o.nSamplesGPU.initialize<double>(cc_, 1, "opesBias_nSamp_" + to_string(bIdx));
+ o.nSamplesGPU.upload(vector<double>{0.0});
  o.sigma0GPU.initialize<double>(cc_, D, "opesBias_sigma0_" + to_string(bIdx));
  o.sigma0GPU.upload(o.sigma0);
  o.logZGPU.initialize<double>(cc_, 1, "opesBias_logZ_" + to_string(bIdx));
@@ -557,23 +570,27 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  // sumW[0] = sum_w (Σ exp(V/kT)), sumW[1] = sum_w2 (Σ exp(2V/kT)).
  o.logSumWGPU.initialize<double>(cc_, 2, "opesBias_sumW_" + to_string(bIdx));
  o.logSumWGPU.upload(vector<double>{exp(-o.gamma), exp(-2.0*o.gamma)});
- o.stepCountGPU.initialize<int>(cc_, 1, "opesBias_stepCnt_" + to_string(bIdx));
- o.stepCountGPU.upload(vector<int>{1});
+ o.stepCountGPU.initialize<double>(cc_, 1, "opesBias_stepCnt_" + to_string(bIdx));
+ o.stepCountGPU.upload(vector<double>{1.0});
 
  o.biasEnergyIdx = biasEnergyCounter++;
 
  // Variant-dependent bias coefficients.
  //   variant=0 METAD:    invGF=(γ-1)/γ,  cutoff²=2γ²/(γ-1),       eps=exp(-1/(invGF(1-invGF)))
- //   variant=1 uniform:  invGF=1,        cutoff²=2γ,               eps=0
+ //   variant=1 uniform:  invGF=1,        cutoff²=2γ,               eps=exp(-γ)
  //   variant=2 EXPLORE:  invGF=γ-1,      cutoff²=2γ (=2·barrier/kT),
  //                       eps=exp(-γ/(γ-1)) = exp(-barrier/((γ-1)kT))
  // barrier_kJ = γ·kT for all variants (passed to eval kernel for the
  // pre-deposit zero-kernel branch).
  double invGF, cutoff2, eps, barrier_kJ;
  if (o.variant == 1) {
+  // bias_prefactor = 1, so eps = exp(-barrier/kT) = exp(-gamma). With eps = 0 the
+  // bias is unbounded below (floored only at kT*log(1e-30) ~ -69 kT), which makes
+  // unexplored regions far more favourable than the barrier parameter allows and
+  // gives the kernels deposited there a vanishing weight.
   invGF      = 1.0;
   cutoff2    = 2.0 * o.gamma;
-  eps        = 0.0;
+  eps        = std::exp(-o.gamma);
   barrier_kJ = o.gamma * o.kT;
  } else if (o.variant == 2) {
   // OPES_METAD_EXPLORE — Invernizzi, Piaggi & Parrinello, JCTC 18:3988 (2022).
@@ -599,21 +616,12 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
   barrier_kJ = o.kT / (1.0 - invGF);   // == γ·kT
  }
 
- // Angular CVs (dihedrals, puckering phase angles) live on a circle: the OPES
- // kernels take circular differences along those dimensions. The mask is a
+ // The OPES kernels take circular differences along periodic CVs. The mask is a
  // compile-time constant of this bias's program.
  unsigned periodicMask = 0;
- for (int spec = 0, slot = 0; spec < force.getNumCollectiveVariableSpecs(); ++spec) {
- int type; vector<int> atoms; vector<double> params;
- force.getCollectiveVariableInfo(spec, type, atoms, params);
- bool phaseAngle = type == GluedForce::CV_PUCKERING && params.size() > 1 &&
- params[1] == (params[0] == 5 ? 1 : 2);
- if (type == GluedForce::CV_DIHEDRAL || phaseAngle)
  for (int d = 0; d < D; ++d)
- if (cvIndices[d] == slot)
+ if (cvPeriodic[cvIndices[d]])
  periodicMask |= (1u << d);
- slot += (type == GluedForce::CV_PATH) ? 2 : 1;
- }
  ComputeProgram oProg = cc_.compileProgram(kOPESKernelSrc,
  {{"OPES_PERIODIC_MASK", to_string(periodicMask)}});
  o.evalKernel = oProg->createKernel("opesEvalBias");
@@ -685,13 +693,6 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  o.welfordKernel->addArg(o.adaptiveSigmaStride); // 6
  }
 
- o.neffKernel = oProg->createKernel("opesUpdateNeff");
- o.neffKernel->addArg(plan_.biasEnergies); // 0
- o.neffKernel->addArg(o.biasEnergyIdx); // 1
- o.neffKernel->addArg(1.0 / o.kT); // 2: invKT
- o.neffKernel->addArg(o.logSumWGPU); // 3
- o.neffKernel->addArg(o.stepCountGPU); // 4
-
  } else if (bType == GluedForce::BIAS_LINEAR) {
  linearBiases_.emplace_back();
  LinearBias& lin = linearBiases_.back();
@@ -700,10 +701,8 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  int D = lin.numCVsBias;
  lin.cvIdxGPU.initialize<int>(cc_, D, "linBias_cvIdx_" + to_string(bIdx));
  lin.cvIdxGPU.upload(vector<int>(cvIndices.begin(), cvIndices.end()));
- vector<float> kVec;
- for (int d = 0; d < D; d++) kVec.push_back((float)bParams[d]);
- lin.params.initialize<float>(cc_, D, "linBias_params_" + to_string(bIdx));
- lin.params.upload(kVec);
+ lin.params.initialize<double>(cc_, D, "linBias_params_" + to_string(bIdx));
+ lin.params.upload(vector<double>(bParams.begin(), bParams.begin() + D));
  lin.biasEnergyIdx = biasEnergyCounter++;
  ComputeProgram linProg = cc_.compileProgram(kLinearKernelSrc, {});
  lin.evalKernel = linProg->createKernel("linearEvalBias");
@@ -727,15 +726,8 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  wall.cvIdxGPU.initialize<int>(cc_, D, "wallBias_cvIdx_" + to_string(bIdx));
  wall.cvIdxGPU.upload(vector<int>(cvIndices.begin(), cvIndices.end()));
  // params = [at_0, kappa_0, eps_0, n_0, at_1, ...] (4 per dim)
- vector<float> pVec;
- for (int d = 0; d < D; d++) {
- pVec.push_back((float)bParams[4*d]);
- pVec.push_back((float)bParams[4*d + 1]);
- pVec.push_back((float)bParams[4*d + 2]);
- pVec.push_back((float)bParams[4*d + 3]);
- }
- wall.params.initialize<float>(cc_, 4*D, "wallBias_params_" + to_string(bIdx));
- wall.params.upload(pVec);
+ wall.params.initialize<double>(cc_, 4*D, "wallBias_params_" + to_string(bIdx));
+ wall.params.upload(vector<double>(bParams.begin(), bParams.begin() + 4*D));
  wall.biasEnergyIdx = biasEnergyCounter++;
  ComputeProgram wallProg = cc_.compileProgram(kWallKernelSrc, {});
  wall.evalKernel = wallProg->createKernel("wallEvalBias");
@@ -747,7 +739,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  wall.evalKernel->addArg(plan_.cvBiasGradients); // 5
  wall.evalKernel->addArg(plan_.biasEnergies); // 6
  wall.evalKernel->addArg(wall.biasEnergyIdx); // 7
- wall.evalKernel->addArg(); // 8: spare (8.5.1 fix)
+ wall.evalKernel->addArg(plan_.cvPeriodic); // 8
 
  } else if (bType == GluedForce::BIAS_OPES_EXPANDED) {
  opesExpandedBiases_.emplace_back();
@@ -776,9 +768,9 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  oe.logZGPU.initialize<double>(cc_, 1,
  "opesExpBias_logZ_" + to_string(bIdx));
  oe.logZGPU.upload(vector<double>{0.0});
- oe.numUpdatesGPU.initialize<int>(cc_, 1,
+ oe.numUpdatesGPU.initialize<double>(cc_, 1,
  "opesExpBias_nUpd_" + to_string(bIdx));
- oe.numUpdatesGPU.upload(vector<int>{0});
+ oe.numUpdatesGPU.upload(vector<double>{0.0});
  oe.biasEnergyIdx = biasEnergyCounter++;
 
  ComputeProgram oeProg = cc_.compileProgram(kOPESExpandedKernelSrc, {});
@@ -805,8 +797,10 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
 
  } else if (bType == GluedForce::BIAS_OPES_MULTITHERMAL) {
  // OPES multithermal: expand one CV_ENERGY over an inverse-temperature ladder.
- // cvIndices = [energy CV value index]; params = [kT0, β_0, ..., β_{N-1}] (β in 1/(kJ/mol));
- // intParams = [pace]. Fully GPU-resident: eval + ΔF-learning run as device kernels.
+ // cvIndices = [energy CV value index]; params = [kT0, β_0, ..., β_{N-1}] (β in 1/(kJ/mol)),
+ // followed by the pressure in kJ/mol/nm^3 if intParams[2] == 1;
+ // intParams = [pace, observationSteps = 1, hasPressure = 0].
+ // Fully GPU-resident: eval + ΔF-learning run as device kernels.
  multithermalBiases_.emplace_back();
  MultithermalBias& mt = multithermalBiases_.back();
  mt.energyCvIdx = cvIndices.empty() ? -1 : cvIndices[0];
@@ -818,16 +812,21 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mt.kT0 = bParams[0];
  mt.beta0 = 1.0 / mt.kT0;
  mt.pace = (bIntParams.size() > 0) ? bIntParams[0] : 500;
- int Nstates = (int)bParams.size() - 1;   // β_0 .. β_{N-1}
+ mt.observationSteps = (bIntParams.size() > 1) ? bIntParams[1] : 1;
+ bool hasPressure = bIntParams.size() > 2 && bIntParams[2] != 0;
+ mt.pressure = hasPressure ? bParams.back() : 0.0;
+ int Nstates = (int)bParams.size() - 1 - (hasPressure ? 1 : 0);   // β_0 .. β_{N-1}
  if (Nstates < 1)
  throw OpenMM::OpenMMException("BIAS_OPES_MULTITHERMAL needs at least one temperature "
  "(params = [kT0, beta_0, ...])");
  mt.betaMinusBeta0.resize(Nstates);
  for (int l = 0; l < Nstates; l++)
  mt.betaMinusBeta0[l] = bParams[1 + l] - mt.beta0;
- mt.deltaF.assign(Nstates, 0.0);   // learned on the fly (init flat)
+ // counter == 0 marks "not initialised": ΔF_l = kT0·(β_l-β0)·<U> is set at the end of
+ // the observation window (see kernel comment).
+ mt.deltaF.assign(Nstates, 0.0);
  mt.rct = 0.0;
- mt.counter = 1;
+ mt.counter = 0;
  mt.biasEnergyIdx = biasEnergyCounter++;
 
  mt.betaMinusBeta0GPU.initialize<double>(cc_, Nstates,
@@ -839,7 +838,10 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mt.rctGPU.initialize<double>(cc_, 1, "mtBias_rct_" + to_string(bIdx));
  mt.rctGPU.upload(vector<double>{0.0});
  mt.counterGPU.initialize<double>(cc_, 1, "mtBias_counter_" + to_string(bIdx));
- mt.counterGPU.upload(vector<double>{1.0});
+ mt.counterGPU.upload(vector<double>{0.0});
+ mt.observationGPU.initialize<double>(cc_, MultithermalBias::kObservationSize,
+ "mtBias_obs_" + to_string(bIdx));
+ mt.observationGPU.upload(vector<double>(MultithermalBias::kObservationSize, 0.0));
 
  ComputeProgram mtProg = cc_.compileProgram(kMultithermalKernelSrc, {});
  mt.evalKernel = mtProg->createKernel("multithermalEvalBias");
@@ -852,7 +854,8 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mt.evalKernel->addArg(plan_.cvBiasGradients);   // 6
  mt.evalKernel->addArg(plan_.biasEnergies);      // 7
  mt.evalKernel->addArg(mt.biasEnergyIdx);        // 8
- mt.evalKernel->addArg();                        // 9: spare (8.5.1 fix)
+ mt.evalKernel->addArg(mt.counterGPU);           // 9: 0 until ΔF is initialised
+ mt.evalKernel->addArg(0.0);                     // 10: pV (setArg per evaluation)
 
  mt.updateDeltaFKernel = mtProg->createKernel("multithermalUpdateDeltaF");
  mt.updateDeltaFKernel->addArg(plan_.cvValues);        // 0
@@ -865,7 +868,10 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mt.updateDeltaFKernel->addArg(mt.biasEnergyIdx);      // 7
  mt.updateDeltaFKernel->addArg(Nstates);               // 8
  mt.updateDeltaFKernel->addArg(mt.kT0);                // 9
- mt.updateDeltaFKernel->addArg();                      // 10: spare (8.5.1 fix)
+ mt.updateDeltaFKernel->addArg((int)0);                // 10: initOnly (set per call)
+ mt.updateDeltaFKernel->addArg(0.0);                   // 11: pV (set per call)
+ mt.updateDeltaFKernel->addArg(mt.observationSteps);   // 12
+ mt.updateDeltaFKernel->addArg(mt.observationGPU);     // 13
 
  } else if (bType == GluedForce::BIAS_EXT_LAGRANGIAN) {
  // Extended Lagrangian / AFED
@@ -907,16 +913,16 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  el.initSKernel->addArg(D); // 3
  el.initSKernel->addArg(); // 4: spare
 
- el.verletKernel = elProg->createKernel("extLagVerlet");
- el.verletKernel->addArg(plan_.cvValues); // 0
- el.verletKernel->addArg(el.cvIdxGPU); // 1
- el.verletKernel->addArg(el.kappaGPU); // 2
- el.verletKernel->addArg(el.massSGPU); // 3
- el.verletKernel->addArg(el.sGPUArr); // 4
- el.verletKernel->addArg(el.pGPUArr); // 5
- el.verletKernel->addArg(0.0); // 6: dt (setArg per step)
- el.verletKernel->addArg(D); // 7
- el.verletKernel->addArg(); // 8: spare
+ el.leapfrogKernel = elProg->createKernel("extLagLeapfrog");
+ el.leapfrogKernel->addArg(plan_.cvValues); // 0
+ el.leapfrogKernel->addArg(el.cvIdxGPU); // 1
+ el.leapfrogKernel->addArg(el.kappaGPU); // 2
+ el.leapfrogKernel->addArg(el.massSGPU); // 3
+ el.leapfrogKernel->addArg(el.sGPUArr); // 4
+ el.leapfrogKernel->addArg(el.pGPUArr); // 5
+ el.leapfrogKernel->addArg(0.0); // 6: dt (setArg per step)
+ el.leapfrogKernel->addArg(D); // 7
+ el.leapfrogKernel->addArg(plan_.cvPeriodic); // 8
 
  el.evalKernel = elProg->createKernel("extLagEvalBias");
  el.evalKernel->addArg(plan_.cvValues); // 0
@@ -928,6 +934,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  el.evalKernel->addArg(plan_.biasEnergies); // 6
  el.evalKernel->addArg(el.biasEnergyIdx); // 7
  el.evalKernel->addArg(0); // 8: initialized (8.5.1 fix)
+ el.evalKernel->addArg(plan_.cvPeriodic); // 9
 
  } else if (bType == GluedForce::BIAS_EDS) {
  // EDS White-Voth: bParams = [target_0, max_range_0, ..., kbt]
@@ -943,7 +950,9 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  }
  eds.kbt = (bParams.size() > (size_t)(2*D)) ? bParams[2*D] : 2.479;  // default ~300K
  eds.lambda.assign(D, 0.0);
- eds.pace = (bIntParams.size() > 0) ? bIntParams[0] : 1;
+ // The update uses the CV variance accumulated over one period, so a period
+ // of one step can never move the coupling (validated to be >= 2).
+ eds.pace = (bIntParams.size() > 0) ? bIntParams[0] : 500;
  eds.initialized = true;  // no init kernel needed
 
  vector<double> zeros(D, 0.0);
@@ -982,7 +991,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  eds.updateStateKernel->addArg(eds.kbt);          // 9: constant double
  eds.updateStateKernel->addArg(0);                // 10: doUpdate (setArg per step)
  eds.updateStateKernel->addArg(D);                // 11
- eds.updateStateKernel->addArg();                 // 12: spare
+ eds.updateStateKernel->addArg(plan_.cvPeriodic); // 12
 
  eds.evalKernel = edsProg->createKernel("edsEvalBias");
  eds.evalKernel->addArg(plan_.cvValues);          // 0
@@ -992,7 +1001,8 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  eds.evalKernel->addArg(plan_.cvBiasGradients);   // 4
  eds.evalKernel->addArg(plan_.biasEnergies);      // 5
  eds.evalKernel->addArg(eds.biasEnergyIdx);       // 6
- eds.evalKernel->addArg();                        // 7: spare
+ eds.evalKernel->addArg(eds.targetGPU);           // 7
+ eds.evalKernel->addArg(plan_.cvPeriodic);        // 8
 
  } else if (bType == GluedForce::BIAS_MAXENT) {
  // MaxEnt: params = [kbt, sigma, alpha, at_0, kappa_0, tau_0, at_1, ...]
@@ -1045,7 +1055,7 @@ void CommonCalcGluedForceKernel::setupBiases(const GluedForce& force) {
  mx.updateKernel->addArg(D);              // 8
  mx.updateKernel->addArg(mx.type);        // 9
  mx.updateKernel->addArg(mx.errorType);   // 10
- mx.updateKernel->addArg(0);              // 11: updateCount (setArg per update)
+ mx.updateKernel->addArg(0.0);            // 11: updateCount (setArg per update)
  mx.updateKernel->addArg();               // 12: spare
 
  mx.evalKernel = mxProg->createKernel("maxentEvalBias");

@@ -3,8 +3,10 @@
 
 #include "GluedForce.h"
 #include "openmm/KernelImpl.h"
+#include "openmm/OpenMMException.h"
 #include "openmm/Platform.h"
 #include "openmm/System.h"
+#include "openmm/Vec3.h"
 #include "openmm/internal/ContextImpl.h"
 #include <string>
 #include <vector>
@@ -31,16 +33,25 @@ public:
                             const GluedForce& force) = 0;
 
     /**
-     * Hand the kernel a linked inner Context (clone of the System minus this
-     * GluedForce) used to evaluate the unbiased total potential energy U and
+     * Hand the kernel a linked inner Context (clone of the System without its
+     * GluedForces) used to evaluate the unbiased total potential energy U and
      * forces F for a CV_ENERGY (OPES multithermal). Called by GluedForceImpl
      * after createLinkedContext. The matching ContextImpl* is passed alongside
      * because the kernel cannot reach Context::getImpl() (private); the device
      * path drives the inner evaluation through it (calcForcesAndEnergy,
-     * getPlatformData). No-op default for platforms without an energy CV.
+     * getPlatformData). Called again with a new Context when the System's forces were
+     * changed (GluedForce::refreshEnergyCV). No-op default for platforms without an
+     * energy CV.
      */
     virtual void setInnerContext(OpenMM::Context* inner,
                                  OpenMM::ContextImpl* innerImpl) {}
+
+    /**
+     * False for a platform that cannot evaluate CVs and biases itself. Its Contexts can
+     * only repeat the result of a GPU Context at the same coordinates; see
+     * GluedForceImpl::mirrorLiveContext.
+     */
+    virtual bool evaluatesCVs() const { return true; }
 
     /**
      * Evaluate all CV kernels, all bias energy/gradient kernels, and apply
@@ -71,13 +82,32 @@ public:
     virtual double downloadLastBias() { return 0.0; }
 
     /**
+     * Bias forces of the last evaluation in user atom order, computed on the host in double
+     * precision from dV/dCV and the CV gradients, so they are not limited by the range of
+     * the GPU's fixed-point force buffer. Energy CVs are left out, because their gradients
+     * are that buffer's content. cvGradients receives dV/dCV for every CV value.
+     */
+    virtual void downloadBiasForces(std::vector<OpenMM::Vec3>& forces,
+                                    std::vector<double>& cvGradients) {
+        throw OpenMM::OpenMMException("GLUED: bias forces are not available on this platform");
+    }
+
+    /** Add forces (user atom order) to the forces of a Context for which evaluatesCVs() is false. */
+    virtual void addForces(OpenMM::ContextImpl& context, const std::vector<OpenMM::Vec3>& forces) {
+        throw OpenMM::OpenMMException("GLUED: addForces is not available on this platform");
+    }
+
+    /**
      * Returns diagnostic metrics for the biasIndex-th OPES bias:
-     *   [0] zed  = exp(logZ)          — normalization estimate
-     *   [1] rct  = kT * logZ          — convergence indicator c(t)
-     *   [2] nker = numKernels         — compressed kernel count
-     *   [3] neff = eff. sample size   — exp(2*logSumW - logSumW2)
+     *   [0] zed  = sum_uprob / (KDEnorm x nker)     — kernel-density normalization
+     *   [1] rct  = kT x log(sum_weights / counter)  — c(t) reweighting offset
+     *   [2] nker = numKernels                       — compressed kernel count
+     *   [3] neff = (1 + sum w)^2 / (1 + sum w^2)    — effective sample size
      */
     virtual std::vector<double> getOPESMetrics(int biasIndex) = 0;
+
+    /** Number of kernels the biasIndex-th OPES bias has deposited, merged ones included. */
+    virtual long long getNumOPESDeposits(int biasIndex) = 0;
 
     /**
      * Download the per-CV σ values of all deposited OPES kernels for a bias.

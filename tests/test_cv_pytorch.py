@@ -37,6 +37,21 @@ def has_torch():
     except ImportError:
         return False
 
+def new_context(system, integrator, platform):
+    """Create a Context, skipping the test when the plugin has no libtorch.
+
+    PyTorch (the Python package) can be installed while the plugin was built
+    without libtorch; that is a missing optional feature, not a failure.
+    """
+    import openmm as mm
+    try:
+        return mm.Context(system, integrator, platform)
+    except mm.OpenMMException as err:
+        if "compiled with libtorch" in str(err):
+            pytest.skip("GLUED was built without libtorch (PyTorch CVs disabled)")
+        raise
+
+
 def make_ctx_pytorch(positions_nm, model_path, atom_indices, bias_gradient,
                      extra_cv_specs=None, extra_bias_grads=None, platform=None):
     """Create a context with a single PyTorch CV (plus optional extras for FD tests).
@@ -90,7 +105,7 @@ def make_ctx_pytorch(positions_nm, model_path, atom_indices, bias_gradient,
 
     sys_.addForce(f)
     integ = mm.VerletIntegrator(0.001)
-    ctx = mm.Context(sys_, integ, platform)
+    ctx = new_context(sys_, integ, platform)
     ctx.setPositions([mm.Vec3(*p) for p in positions_nm])
     return ctx, f, pt_cv_idx
 
@@ -369,7 +384,7 @@ def test_fd_force_check(platform):
             f.setTestBiasGradients(gv)
             sys_.addForce(f)
             integ = mm.VerletIntegrator(0.001)
-            ctx = mm.Context(sys_, integ, platform)
+            ctx = new_context(sys_, integ, platform)
             ctx.setPositions([mm.Vec3(*p) for p in pos])
             ctx.getState(getForces=True)
             vals = f.getLastCVValues(ctx)

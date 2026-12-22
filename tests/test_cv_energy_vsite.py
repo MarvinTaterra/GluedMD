@@ -17,6 +17,7 @@ twice they'd be long by M·F_vsite. Only the correct single redistribution gives
 """
 import os, sys, math
 import openmm as mm
+import pytest
 from openmm import app, unit
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -25,15 +26,6 @@ import glued
 
 KJ = unit.kilojoule_per_mole
 KJNM = unit.kilojoule_per_mole / unit.nanometer
-
-
-def _platform():
-    for name in ("CUDA", "OpenCL"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            pass
-    return None
 
 
 def _build_water_box(model):
@@ -72,7 +64,8 @@ def _glued(platform, sys_xml, positions, k):
             st.getForces(asNumpy=True).value_in_unit(KJNM))
 
 
-def run_model(platform, model):
+@pytest.mark.parametrize("model", ["tip4pew", "tip5p"])
+def test_energy_cv_with_virtual_sites(platform, model):
     system, positions = _build_water_box(model)
     nat = system.getNumParticles()
     nvsite = sum(1 for i in range(nat) if system.isVirtualSite(i))
@@ -117,18 +110,3 @@ def run_model(platform, model):
     Em = cm.getState(getEnergy=True).getPotentialEnergy().value_in_unit(KJ)
     assert math.isfinite(Em), f"{model}: multithermal energy non-finite"
     print(f"     multithermal runs: E = {Em:.1f} kJ/mol (finite)  ✓")
-
-
-def main():
-    plat = _platform()
-    if plat is None:
-        print("SKIP: CV_ENERGY requires the CUDA or OpenCL platform.")
-        return
-    print(f"CV_ENERGY virtual-site tests ({plat.getName()} platform):")
-    for model in ("tip4pew", "tip5p"):
-        run_model(plat, model)
-    print("All virtual-site energy-CV tests passed.")
-
-
-if __name__ == "__main__":
-    main()

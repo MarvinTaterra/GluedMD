@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -72,7 +73,13 @@ atomicAdd(volatile __global double* p, double val) {
 
 // ---------------------------------------------------------------------------
 // Geometry device functions prepended to every kernel that needs PBC.
-// Triclinic minimum-image order is strict: Z first, then Y, then X.
+//
+// deltaPBC returns the shortest periodic image of dr. Subtracting rounded multiples
+// of c, b and a in that order is exact for a rectangular box, but in a tilted box it
+// can return a longer image once the distance exceeds half the smallest box height.
+// Every nonzero lattice vector is at least as long as the smallest box height h, so an
+// image shorter than h/2 is certain to be the shortest one; anything longer is compared
+// with all lattice translations that could still beat it.
 // ---------------------------------------------------------------------------
 extern const string kGeometryFunctions = kAtomicAddShim + R"(
 DEVICE inline real3 deltaPBC(
@@ -89,6 +96,33 @@ DEVICE inline real3 deltaPBC(
  dr.y -= scale2 * boxVecY.y;
  real scale1 = floor(dr.x * invBoxSize.x + (real)0.5);
  dr.x -= scale1 * boxVecX.x;
+ if (boxVecY.x != 0 || boxVecZ.x != 0 || boxVecZ.y != 0) {
+  real height = min(boxVecX.x, min(boxVecY.y, boxVecZ.z));
+  real best = dr.x*dr.x + dr.y*dr.y + dr.z*dr.z;
+  if (4*best > height*height) {
+   real3 d = dr;
+   int kMax = (int)floor((SQRT(best) + fabs(d.z)) * invBoxSize.z);
+   for (int k = -kMax; k <= kMax; k++) {
+    real z = d.z + k*boxVecZ.z;
+    real left = best - z*z;
+    if (left <= 0) continue;
+    real radius = SQRT(left);
+    real y0 = d.y + k*boxVecZ.y;
+    int jMin = (int)ceil((-radius - y0) * invBoxSize.y);
+    int jMax = (int)floor((radius - y0) * invBoxSize.y);
+    for (int j = jMin; j <= jMax; j++) {
+     real y = y0 + j*boxVecY.y;
+     real x = d.x + k*boxVecZ.x + j*boxVecY.x;
+     x -= floor(x * invBoxSize.x + (real)0.5) * boxVecX.x;
+     real r2 = x*x + y*y + z*z;
+     if (r2 < best) {
+      best = r2;
+      dr = make_real3(x, y, z);
+     }
+    }
+   }
+  }
+ }
  return dr;
 }
 
@@ -111,6 +145,101 @@ DEVICE inline real distanceNoPBC(real4 posA, real4 posB) {
  real dy = posB.y - posA.y;
  real dz = posB.z - posA.z;
  return sqrt(dx*dx + dy*dy + dz*dz);
+}
+
+// ---------------------------------------------------------------------------
+// Rational switching function s(x) = (1 - x^n)/(1 - x^m), m > n > 0, and its
+// derivative ds/dx, for x >= 0.
+//
+// The textbook quotient is 0/0 at x = 1, loses all significant digits of the
+// derivative in single precision for |x-1| < ~1e-3, and overflows for large x
+// (x^(n+m-1) exceeds FLT_MAX long before s itself stops being representable).
+// Three algebraically identical forms are used so that every branch is free
+// of cancellation and overflow:
+//   |x-1| <= 0.25 : s = P_n(x)/P_m(x), P_k(x) = 1 + x + ... + x^(k-1)
+//                   (the common factor (1-x) is divided out analytically)
+//   x < 0.75      : the direct quotient, built from integer powers
+//   x > 1.25      : y = 1/x, s = y^(m-n) (1 - y^n)/(1 - y^m)  (decays to 0)
+// Non-integer exponents (and m > 128) take a double-precision path.
+// ---------------------------------------------------------------------------
+DEVICE inline real gluedIntPow(real x, int n) {
+ real r = (real)1;
+ real b = x;
+ while (n > 0) {
+ if (n & 1) r *= b;
+ n >>= 1;
+ if (n > 0) b *= b;
+ }
+ return r;
+}
+
+DEVICE inline void gluedRationalSwitch(real x, real rn, real rm, real* sOut, real* dsdxOut) {
+ int n = (int)(rn + (real)0.5);
+ int m = (int)(rm + (real)0.5);
+ bool integral = (fabs(rn - (real)n) < (real)1e-6 && fabs(rm - (real)m) < (real)1e-6
+                  && n > 0 && m > n && m <= 128);
+ if (integral) {
+ if (x < (real)0.75) {
+  real xnm1 = gluedIntPow(x, n - 1);
+  real xn   = xnm1 * x;
+  real xmm1 = xnm1 * gluedIntPow(x, m - n);
+  real xm   = xmm1 * x;
+  real denom = (real)1 - xm;
+  *sOut    = ((real)1 - xn) / denom;
+  *dsdxOut = ((real)m * xmm1 - (real)n * xnm1 + (real)(n - m) * xn * xmm1)
+             / (denom * denom);
+ } else if (x <= (real)1.25) {
+  // Horner evaluation of P_k and P_k' for k = n and k = m in one pass.
+  real P = (real)0, dP = (real)0, Pn = (real)0, dPn = (real)0;
+  for (int j = 0; j < m; j++) {
+  dP = dP * x + P;
+  P  = P * x + (real)1;
+  if (j == n - 1) { Pn = P; dPn = dP; }
+  }
+  real sv = Pn / P;
+  *sOut    = sv;
+  *dsdxOut = (dPn - sv * dP) / P;
+ } else {
+  real y   = (real)1 / x;
+  real ynm = gluedIntPow(y, m - n);
+  real yn  = gluedIntPow(y, n);
+  real ym  = ynm * yn;
+  real denom = (real)1 - ym;
+  *sOut    = ynm * ((real)1 - yn) / denom;
+  *dsdxOut = -y * ynm * ((real)(m - n) - (real)m * yn + (real)n * ym)
+             / (denom * denom);
+ }
+ return;
+ }
+ // General (non-integer) exponents: double precision.
+ double xd = (double)x, nd = (double)rn, md = (double)rm;
+ double dx = xd - 1.0;
+ double sv, dv;
+ if (fabs(dx) < 1e-4) {
+ // Taylor expansion around x = 1.
+ double s0 = nd / md;
+ double s1 = 0.5 * nd * (nd - md) / md;
+ double s2 = nd * (md*md - 3.0*md*(nd - 1.0) + nd*(2.0*nd - 3.0)) / (6.0*md);
+ sv = s0 + dx * (s1 + 0.5 * dx * s2);
+ dv = s1 + dx * s2;
+ } else if (xd < 1.0) {
+ double xnm1 = (xd > 0.0) ? pow(xd, nd - 1.0) : ((nd == 1.0) ? 1.0 : 0.0);
+ double xmm1 = (xd > 0.0) ? pow(xd, md - 1.0) : 0.0;
+ double xn = xnm1 * xd, xm = xmm1 * xd;
+ double denom = 1.0 - xm;
+ sv = (1.0 - xn) / denom;
+ dv = (md * xmm1 - nd * xnm1 + (nd - md) * xn * xmm1) / (denom * denom);
+ } else {
+ double y   = 1.0 / xd;
+ double ynm = pow(y, md - nd);
+ double yn  = pow(y, nd);
+ double ym  = ynm * yn;
+ double denom = 1.0 - ym;
+ sv = ynm * (1.0 - yn) / denom;
+ dv = -y * ynm * ((md - nd) - md * yn + nd * ym) / (denom * denom);
+ }
+ *sOut    = (real)sv;
+ *dsdxOut = (real)dv;
 }
 )";
 
@@ -235,8 +364,10 @@ KERNEL void cvDistance(
 // Angle CV kernel.
 //
 // One thread per angle CV. Atoms stored as triplets (A, B, C) where B is
-// the vertex. Gradient: dTheta/dA = -(n2 - cosT*n1)/(r1*sinT), etc.
-// Guard: sinT < 1e-6 zeroes the gradient (collinear atoms, theta ~ 0 or pi).
+// the vertex. With the unit vectors n1, n2 along BA, BC and c = n1 x n2:
+//   theta = atan2(|c|, n1.n2),  dTheta/dA = (n1 x c)/(r1 |c|),  dTheta/dC = -(n2 x c)/(r2 |c|)
+// Unlike acos(n1.n2), this keeps full precision for nearly collinear atoms, where the
+// cosine is flat. The gradient has no direction for exactly collinear atoms and is zero.
 // ---------------------------------------------------------------------------
 extern const string kAngleKernelSrc = kGeometryFunctions + R"(
 KERNEL void cvAngle(
@@ -282,25 +413,17 @@ KERNEL void cvAngle(
  real3 n1 = make_real3(dr1.x*invR1, dr1.y*invR1, dr1.z*invR1);
  real3 n2 = make_real3(dr2.x*invR2, dr2.y*invR2, dr2.z*invR2);
 
+ real3 c = make_real3(n1.y*n2.z - n1.z*n2.y, n1.z*n2.x - n1.x*n2.z, n1.x*n2.y - n1.y*n2.x);
+ real sinT = sqrt(c.x*c.x + c.y*c.y + c.z*c.z);
  real cosT = n1.x*n2.x + n1.y*n2.y + n1.z*n2.z;
- cosT = max((real)-1.0, min((real)1.0, cosT));
- real theta = acos(cosT);
- real sinT = sqrt((real)1.0 - cosT*cosT);
- real invSin = (sinT > (real)1e-6) ? ((real)1.0/sinT) : (real)0.0;
+ real invSin = (sinT > (real)1e-12) ? ((real)1.0/sinT) : (real)0.0;
 
- cvValues[firstCVIndex + i] = (double)theta;
+ cvValues[firstCVIndex + i] = (double)atan2(sinT, cosT);
 
- // dTheta/dA = -(n2 - cosT*n1) / (r1*sinT)
- // dTheta/dC = -(n1 - cosT*n2) / (r2*sinT)
- // dTheta/dB = -(dTheta/dA + dTheta/dC)
  real s1 = invR1 * invSin;
- real s2 = invR2 * invSin;
- real3 jacA = make_real3(-(n2.x - cosT*n1.x)*s1,
- -(n2.y - cosT*n1.y)*s1,
- -(n2.z - cosT*n1.z)*s1);
- real3 jacC = make_real3(-(n1.x - cosT*n2.x)*s2,
- -(n1.y - cosT*n2.y)*s2,
- -(n1.z - cosT*n2.z)*s2);
+ real s2 = -invR2 * invSin;
+ real3 jacA = make_real3((n1.y*c.z - n1.z*c.y)*s1, (n1.z*c.x - n1.x*c.z)*s1, (n1.x*c.y - n1.y*c.x)*s1);
+ real3 jacC = make_real3((n2.y*c.z - n2.z*c.y)*s2, (n2.z*c.x - n2.x*c.z)*s2, (n2.x*c.y - n2.y*c.x)*s2);
  real3 jacB = make_real3(-(jacA.x+jacC.x), -(jacA.y+jacC.y), -(jacA.z+jacC.z));
 
  int jac0 = firstJacEntry + 3*i;
@@ -449,20 +572,23 @@ KERNEL void cvDihedral(
 // ---------------------------------------------------------------------------
 // COM-distance CV kernel.
 //
-// One thread per CV. atomOffsets is a 2*numCVs+1 interleaved prefix-sum:
+// One thread block per CV: its GROUP_THREADS threads share the atoms, first to sum the
+// centres, then to write the Jacobian. atomOffsets is a 2*numCVs+1 interleaved prefix-sum:
 // group1 of CV i: [atomOffsets[2i], atomOffsets[2i+1])
 // group2 of CV i: [atomOffsets[2i+1], atomOffsets[2i+2])
 // Each offset is an index into atoms[] and masses[].
 // Jacobian: dDist/dr_k = -dr_unit * (m_k/M1) for k in group1,
 // = +dr_unit * (m_k/M2) for k in group2.
+// Each centre is summed in double precision relative to the group's first atom, so the
+// result does not lose digits with the group size or the distance from the origin.
 // ---------------------------------------------------------------------------
 extern const string kCOMDistanceKernelSrc = kGeometryFunctions + R"(
 KERNEL void cvCOMDistance(
  GLOBAL const real4* RESTRICT posq,
  GLOBAL const int* RESTRICT atomOffsets,
  GLOBAL const int* RESTRICT atoms,
- GLOBAL const float* RESTRICT masses,
- GLOBAL const float* RESTRICT totalMasses,
+ GLOBAL const double* RESTRICT masses,
+ GLOBAL const double* RESTRICT totalMasses,
  int numCVs,
  int firstCVIndex,
  int firstJacEntry,
@@ -479,62 +605,65 @@ KERNEL void cvCOMDistance(
  real4 boxVecZ,
  int periodic
 ) {
- for (int i = GLOBAL_ID; i < numCVs; i += GLOBAL_SIZE) {
+ LOCAL double part[6*GROUP_THREADS];
+ LOCAL double total[6];
+ int me = LOCAL_ID;
+ for (int i = GROUP_ID; i < numCVs; i += NUM_GROUPS) {
  int g1Start = atomOffsets[2*i];
  int g2Start = atomOffsets[2*i + 1];
  int g2End = atomOffsets[2*i + 2];
- int ng1 = g2Start - g1Start;
- int ng2 = g2End - g2Start;
- float m1 = totalMasses[2*i];
- float m2 = totalMasses[2*i + 1];
+ double invM1 = 1.0 / totalMasses[2*i];
+ double invM2 = 1.0 / totalMasses[2*i + 1];
+ real4 ref1 = posq[atoms[g1Start]];
+ real4 ref2 = posq[atoms[g2Start]];
 
- real3 com1 = make_real3((real)0, (real)0, (real)0);
- for (int j = 0; j < ng1; j++) {
- real4 p = posq[atoms[g1Start + j]];
- float w = masses[g1Start + j];
- com1.x += (real)w * p.x;
- com1.y += (real)w * p.y;
- com1.z += (real)w * p.z;
+ // Every thread sums its share of the atoms, ...
+ double cx1 = 0, cy1 = 0, cz1 = 0;
+ for (int j = g1Start + me; j < g2Start; j += GROUP_THREADS) {
+ real4 p = posq[atoms[j]];
+ double w = masses[j];
+ cx1 += w * ((double)p.x - ref1.x);
+ cy1 += w * ((double)p.y - ref1.y);
+ cz1 += w * ((double)p.z - ref1.z);
  }
- real inv1 = (real)1.0 / (real)m1;
- com1.x *= inv1; com1.y *= inv1; com1.z *= inv1;
-
- real3 com2 = make_real3((real)0, (real)0, (real)0);
- for (int j = 0; j < ng2; j++) {
- real4 p = posq[atoms[g2Start + j]];
- float w = masses[g2Start + j];
- com2.x += (real)w * p.x;
- com2.y += (real)w * p.y;
- com2.z += (real)w * p.z;
+ double cx2 = 0, cy2 = 0, cz2 = 0;
+ for (int j = g2Start + me; j < g2End; j += GROUP_THREADS) {
+ real4 p = posq[atoms[j]];
+ double w = masses[j];
+ cx2 += w * ((double)p.x - ref2.x);
+ cy2 += w * ((double)p.y - ref2.y);
+ cz2 += w * ((double)p.z - ref2.z);
  }
- real inv2 = (real)1.0 / (real)m2;
- com2.x *= inv2; com2.y *= inv2; com2.z *= inv2;
-
- real3 dr = make_real3(com2.x - com1.x, com2.y - com1.y, com2.z - com1.z);
+ part[6*me] = cx1; part[6*me+1] = cy1; part[6*me+2] = cz1;
+ part[6*me+3] = cx2; part[6*me+4] = cy2; part[6*me+5] = cz2;
+ SYNC_THREADS;
+ // ... the first six threads add the shares up, ...
+ for (int c = me; c < 6; c += GROUP_THREADS) {
+ double sum = 0;
+ for (int k = 0; k < GROUP_THREADS; k++) sum += part[6*k + c];
+ total[c] = sum;
+ }
+ SYNC_THREADS;
+ real3 dr = make_real3((real)((double)ref2.x - ref1.x + total[3]*invM2 - total[0]*invM1),
+ (real)((double)ref2.y - ref1.y + total[4]*invM2 - total[1]*invM1),
+ (real)((double)ref2.z - ref1.z + total[5]*invM2 - total[2]*invM1));
  if (periodic)
  dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
 
  real dist = sqrt(dr.x*dr.x + dr.y*dr.y + dr.z*dr.z);
  real invDist = (dist > (real)1e-10) ? ((real)1.0/dist) : (real)0.0;
- cvValues[firstCVIndex + i] = (double)dist;
-
  int cvIdx = firstCVIndex + i;
- for (int j = 0; j < ng1; j++) {
- int jac = firstJacEntry + g1Start + j;
- float w = masses[g1Start + j] / m1;
- jacobianAtomIdx[jac] = atoms[g1Start + j];
- jacobianGradsX[jac] = (float)(-dr.x * invDist * (real)w);
- jacobianGradsY[jac] = (float)(-dr.y * invDist * (real)w);
- jacobianGradsZ[jac] = (float)(-dr.z * invDist * (real)w);
- jacobianCvIdx[jac] = cvIdx;
- }
- for (int j = 0; j < ng2; j++) {
- int jac = firstJacEntry + g2Start + j;
- float w = masses[g2Start + j] / m2;
- jacobianAtomIdx[jac] = atoms[g2Start + j];
- jacobianGradsX[jac] = (float)(dr.x * invDist * (real)w);
- jacobianGradsY[jac] = (float)(dr.y * invDist * (real)w);
- jacobianGradsZ[jac] = (float)(dr.z * invDist * (real)w);
+ if (me == 0)
+ cvValues[cvIdx] = (double)dist;
+
+ // ... and every thread writes the gradients of its atoms.
+ for (int j = g1Start + me; j < g2End; j += GROUP_THREADS) {
+ int jac = firstJacEntry + j;
+ real w = (j < g2Start) ? (real)(-masses[j] * invM1) : (real)(masses[j] * invM2);
+ jacobianAtomIdx[jac] = atoms[j];
+ jacobianGradsX[jac] = (float)(dr.x * invDist * w);
+ jacobianGradsY[jac] = (float)(dr.y * invDist * w);
+ jacobianGradsZ[jac] = (float)(dr.z * invDist * w);
  jacobianCvIdx[jac] = cvIdx;
  }
  }
@@ -549,21 +678,17 @@ KERNEL void cvCOMDistance(
 //
 // PBC is NOT applied when computing the COM (molecule assumed whole);
 // only applied when measuring each atom's displacement from COM.
+//
+// One thread block per CV, as in cvCOMDistance: its threads share the atoms in the centre,
+// Rg² and Jacobian passes.
 // ---------------------------------------------------------------------------
-// cvGyration originally had 3 atom loops each re-loading posq (COM, Rg², Jacobian).
-// The Rg² and Jacobian loops both compute dr = p - com from the same positions.
-// Caching (drx, dry, drz) in the Rg² pass lets the Jacobian pass skip the
-// re-load and PBC re-application.  MAX_GYR_ATOMS caps the cache; larger molecules
-// fall back to re-loading (correctness preserved either way).
-#define MAX_GYR_ATOMS 256
 extern const string kGyrationKernelSrc = kGeometryFunctions + R"(
-#define MAX_GYR_ATOMS 256
 KERNEL void cvGyration(
  GLOBAL const real4* RESTRICT posq,
  GLOBAL const int* RESTRICT atomOffsets,
  GLOBAL const int* RESTRICT atoms,
- GLOBAL const float* RESTRICT masses,
- GLOBAL const float* RESTRICT totalMasses,
+ GLOBAL const double* RESTRICT masses,
+ GLOBAL const double* RESTRICT totalMasses,
  int numCVs,
  int firstCVIndex,
  int firstJacEntry,
@@ -580,61 +705,70 @@ KERNEL void cvGyration(
  real4 boxVecZ,
  int periodic
 ) {
- for (int i = GLOBAL_ID; i < numCVs; i += GLOBAL_SIZE) {
+ LOCAL double part[3*GROUP_THREADS];
+ LOCAL double total[3];
+ int me = LOCAL_ID;
+ for (int i = GROUP_ID; i < numCVs; i += NUM_GROUPS) {
  int aStart = atomOffsets[i];
  int aEnd = atomOffsets[i + 1];
- int nAtoms = aEnd - aStart;
- float totalM = totalMasses[i];
- real invM = (real)1.0 / (real)totalM;
- bool useCache = (nAtoms <= MAX_GYR_ATOMS);
+ double invM = 1.0 / totalMasses[i];
 
- // COM pass — unchanged, must precede Rg².
- real3 com = make_real3((real)0, (real)0, (real)0);
- for (int j = 0; j < nAtoms; j++) {
- real4 p = posq[atoms[aStart + j]];
- float m = masses[aStart + j];
- com.x += (real)m * p.x;
- com.y += (real)m * p.y;
- com.z += (real)m * p.z;
+ // Centre: relative to the first atom and in double precision, so that no digits are
+ // lost for large groups or far from the origin.
+ real4 ref = posq[atoms[aStart]];
+ double sx = 0, sy = 0, sz = 0;
+ for (int j = aStart + me; j < aEnd; j += GROUP_THREADS) {
+ real4 p = posq[atoms[j]];
+ double m = masses[j];
+ sx += m * ((double)p.x - ref.x);
+ sy += m * ((double)p.y - ref.y);
+ sz += m * ((double)p.z - ref.z);
  }
- com.x *= invM; com.y *= invM; com.z *= invM;
+ part[3*me] = sx; part[3*me+1] = sy; part[3*me+2] = sz;
+ SYNC_THREADS;
+ for (int c = me; c < 3; c += GROUP_THREADS) {
+ double sum = 0;
+ for (int k = 0; k < GROUP_THREADS; k++) sum += part[3*k + c];
+ total[c] = sum;
+ }
+ SYNC_THREADS;
+ double comX = total[0]*invM + ref.x, comY = total[1]*invM + ref.y, comZ = total[2]*invM + ref.z;
 
- // Rg² pass: accumulate and cache (drx,dry,drz) when nAtoms fits.
- float cDrX[MAX_GYR_ATOMS], cDrY[MAX_GYR_ATOMS], cDrZ[MAX_GYR_ATOMS];
- real rg2 = (real)0;
- for (int j = 0; j < nAtoms; j++) {
- real4 p = posq[atoms[aStart + j]];
- float m = masses[aStart + j];
- real3 dr = make_real3(p.x - com.x, p.y - com.y, p.z - com.z);
+ // Rg²
+ double share = 0;
+ for (int j = aStart + me; j < aEnd; j += GROUP_THREADS) {
+ real4 p = posq[atoms[j]];
+ real3 dr = make_real3((real)(p.x - comX), (real)(p.y - comY), (real)(p.z - comZ));
  if (periodic)
  dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
- rg2 += (real)m * (dr.x*dr.x + dr.y*dr.y + dr.z*dr.z);
- if (useCache) { cDrX[j] = (float)dr.x; cDrY[j] = (float)dr.y; cDrZ[j] = (float)dr.z; }
+ share += masses[j] * (dr.x*dr.x + dr.y*dr.y + dr.z*dr.z);
  }
- rg2 *= invM;
- real rg = sqrt(rg2);
+ part[me] = share;
+ SYNC_THREADS;
+ if (me == 0) {
+ double sum = 0;
+ for (int k = 0; k < GROUP_THREADS; k++) sum += part[k];
+ total[0] = sum;
+ }
+ SYNC_THREADS;
+ real rg = (real)sqrt(total[0] * invM);
  real invRg = (rg > (real)1e-10) ? ((real)1.0 / rg) : (real)0.0;
- cvValues[firstCVIndex + i] = (double)rg;
-
- // Jacobian pass: dRg/dr_k = (m_k/M) * dr_k / Rg — reuse cached dr when available.
  int cvIdx = firstCVIndex + i;
- for (int j = 0; j < nAtoms; j++) {
- float m = masses[aStart + j];
- real3 dr;
- if (useCache) {
-  dr = make_real3((real)cDrX[j], (real)cDrY[j], (real)cDrZ[j]);
- } else {
-  real4 p = posq[atoms[aStart + j]];
-  dr = make_real3(p.x - com.x, p.y - com.y, p.z - com.z);
-  if (periodic)
-  dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
- }
- float w = m / totalM;
- int jac = firstJacEntry + aStart + j;
- jacobianAtomIdx[jac] = atoms[aStart + j];
- jacobianGradsX[jac] = (float)((real)w * dr.x * invRg);
- jacobianGradsY[jac] = (float)((real)w * dr.y * invRg);
- jacobianGradsZ[jac] = (float)((real)w * dr.z * invRg);
+ if (me == 0)
+ cvValues[cvIdx] = (double)rg;
+
+ // Jacobian: dRg/dr_k = (m_k/M) * dr_k / Rg
+ for (int j = aStart + me; j < aEnd; j += GROUP_THREADS) {
+ real4 p = posq[atoms[j]];
+ real3 dr = make_real3((real)(p.x - comX), (real)(p.y - comY), (real)(p.z - comZ));
+ if (periodic)
+ dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
+ real w = (real)(masses[j] * invM);
+ int jac = firstJacEntry + j;
+ jacobianAtomIdx[jac] = atoms[j];
+ jacobianGradsX[jac] = (float)(w * dr.x * invRg);
+ jacobianGradsY[jac] = (float)(w * dr.y * invRg);
+ jacobianGradsZ[jac] = (float)(w * dr.z * invRg);
  jacobianCvIdx[jac] = cvIdx;
  }
  }
@@ -889,32 +1023,33 @@ KERNEL void cvRMSD(
 )";
 
 // ---------------------------------------------------------------------------
-// Coordination number CV kernel.
+// Coordination number CV kernels.
 //
-// One thread per CV. Rational switching function:
-// f(r) = (1 - x^n) / (1 - x^m), x = r/r0, clamped to 0 for r >= r0.
-// CN = sum_{k in A, l in B} f(r_kl).
-// Jacobian accumulated per-atom across all pairs involving that atom.
-// dCN/d(r_k) = sum_l dfdr * (r_k - r_l)/r
-// dCN/d(r_l) = -sum_k dfdr * (r_k - r_l)/r
+// CN = sum_{k in A, l in B} f(r_kl) with the rational switching function
+// f(r) = (1 - x^n) / (1 - x^m), x = r/r0 (f = n/m at r = r0, decaying to 0 beyond).
+//
+// cvCoordination runs one work item per atom of either group. Each loops over the
+// opposite group and accumulates the gradient of its own atom and its own contact count,
+// so no two work items write to the same place. Every pair is therefore evaluated twice,
+// which costs far less than running all pairs in sequence. cvCoordinationSum then adds the
+// counts of one group (the smaller one; both sums are equal).
+//
+// An atom that is in both groups is not paired with itself. Two different atoms at the
+// same position count as a full contact; the direction of their force is undefined and
+// taken as zero.
 // atomOffsets[2*N+1] is interleaved: [g1Start, g2Start, g2End, ...].
 // ---------------------------------------------------------------------------
-// Pre-load g2 atom positions before the k×l nested loop so each pL is fetched
-// once from global memory instead of ng1 times.  Savings: ng2×(ng1-1) reads.
-// MAX_COORD_G2 caps the cache; larger g2 groups fall back to per-iteration loads.
-#define MAX_COORD_G2 256
-
 extern const string kCoordinationKernelSrc = kGeometryFunctions + R"(
-#define MAX_COORD_G2 256
 KERNEL void cvCoordination(
  GLOBAL const real4* RESTRICT posq,
  GLOBAL const int* RESTRICT atomOffsets,
  GLOBAL const int* RESTRICT atoms,
- GLOBAL const float* RESTRICT params,
- int numCVs,
+ GLOBAL const double* RESTRICT params,
+ int numEntries,
  int firstCVIndex,
  int firstJacEntry,
- GLOBAL double* RESTRICT cvValues,
+ GLOBAL const int* RESTRICT entryCV,        // coordination CV that an atom entry belongs to
+ GLOBAL double* RESTRICT contactCounts,     // contacts of each atom entry
  GLOBAL int* RESTRICT jacobianAtomIdx,
  GLOBAL float* RESTRICT jacobianGradsX,
  GLOBAL float* RESTRICT jacobianGradsY,
@@ -927,113 +1062,62 @@ KERNEL void cvCoordination(
  real4 boxVecZ,
  int periodic
 ) {
+ for (int j = GLOBAL_ID; j < numEntries; j += GLOBAL_SIZE) {
+  int i = entryCV[j];
+  bool inFirstGroup = (j < atomOffsets[2*i + 1]);
+  int start = inFirstGroup ? atomOffsets[2*i + 1] : atomOffsets[2*i];
+  int end   = inFirstGroup ? atomOffsets[2*i + 2] : atomOffsets[2*i + 1];
+  real r0 = (real)params[3*i];
+  real rn = (real)params[3*i + 1];
+  real rm = (real)params[3*i + 2];
+  int atom = atoms[j];
+  real4 pos = posq[atom];
+
+  double count = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
+  for (int k = start; k < end; k++) {
+   int other = atoms[k];
+   if (other == atom) continue;
+   real4 pos2 = posq[other];
+   real3 dr = make_real3(pos.x - pos2.x, pos.y - pos2.y, pos.z - pos2.z);
+   if (periodic)
+    dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
+   real r = SQRT(dr.x*dr.x + dr.y*dr.y + dr.z*dr.z);
+   real f, dfdx;
+   gluedRationalSwitch(r / r0, rn, rm, &f, &dfdx);
+   count += f;
+   if (r > 0) {
+    real scale = dfdx / (r0 * r);
+    gx += scale * dr.x;
+    gy += scale * dr.y;
+    gz += scale * dr.z;
+   }
+  }
+  contactCounts[j] = count;
+
+  int jac = firstJacEntry + j;
+  jacobianAtomIdx[jac] = atom;
+  jacobianGradsX[jac] = (float)gx;
+  jacobianGradsY[jac] = (float)gy;
+  jacobianGradsZ[jac] = (float)gz;
+  jacobianCvIdx[jac] = firstCVIndex + i;
+ }
+}
+
+KERNEL void cvCoordinationSum(
+ GLOBAL const int* RESTRICT atomOffsets,
+ GLOBAL const double* RESTRICT contactCounts,
+ int numCVs,
+ int firstCVIndex,
+ GLOBAL double* RESTRICT cvValues
+) {
  for (int i = GLOBAL_ID; i < numCVs; i += GLOBAL_SIZE) {
- int g1Start = atomOffsets[2*i];
- int g2Start = atomOffsets[2*i + 1];
- int g2End = atomOffsets[2*i + 2];
- int ng1 = g2Start - g1Start;
- int ng2 = g2End - g2Start;
- int cvIdx = firstCVIndex + i;
-
- real r0 = (real)params[3*i];
- real rn = (real)params[3*i + 1];
- real rm = (real)params[3*i + 2];
-
- // Zero-initialize Jacobian entries and set atom + CV indices
- for (int j = 0; j < ng1; j++) {
- int jac = firstJacEntry + g1Start + j;
- jacobianAtomIdx[jac] = atoms[g1Start + j];
- jacobianGradsX[jac] = (float)0;
- jacobianGradsY[jac] = (float)0;
- jacobianGradsZ[jac] = (float)0;
- jacobianCvIdx[jac] = cvIdx;
- }
- for (int j = 0; j < ng2; j++) {
- int jac = firstJacEntry + g2Start + j;
- jacobianAtomIdx[jac] = atoms[g2Start + j];
- jacobianGradsX[jac] = (float)0;
- jacobianGradsY[jac] = (float)0;
- jacobianGradsZ[jac] = (float)0;
- jacobianCvIdx[jac] = cvIdx;
- }
-
- // Taylor coefficients for (1−x^n)/(1−x^m) around x=1, derived from standard calculus.
- real preRes    = rn / rm;
- real preDfunc  = (real)0.5 * rn * (rn - rm) / rm;
- real preSecDev = rn * (rm*rm - (real)3.0*rm*(rn-(real)1.0)
-                      + rn*((real)2.0*rn-(real)3.0)) / ((real)6.0*rm);
-
- // Cache g2 positions once; reused across all ng1 outer iterations.
- bool useG2Cache = (ng2 <= MAX_COORD_G2);
- float cLx[MAX_COORD_G2], cLy[MAX_COORD_G2], cLz[MAX_COORD_G2];
- if (useG2Cache) {
- for (int l = 0; l < ng2; l++) {
-  real4 pL = posq[atoms[g2Start + l]];
-  cLx[l] = (float)pL.x; cLy[l] = (float)pL.y; cLz[l] = (float)pL.z;
- }
- }
-
- real cn = (real)0;
- for (int k = 0; k < ng1; k++) {
- real4 pK = posq[atoms[g1Start + k]];
- for (int l = 0; l < ng2; l++) {
- real pLx, pLy, pLz;
- if (useG2Cache) {
-  pLx = (real)cLx[l]; pLy = (real)cLy[l]; pLz = (real)cLz[l];
- } else {
-  real4 pL = posq[atoms[g2Start + l]];
-  pLx = pL.x; pLy = pL.y; pLz = pL.z;
- }
- real3 dr = make_real3(pK.x - pLx, pK.y - pLy, pK.z - pLz);
- if (periodic)
- dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
- real r2 = dr.x*dr.x + dr.y*dr.y + dr.z*dr.z;
- if (r2 < (real)1e-20) continue;
- real r = sqrt(r2);
- real x = r / r0;
- // Skip only very distant pairs where pow() would overflow.
- if (x > (real)1000.0) continue;
-
- real f, dfdr;
- real dx1 = x - (real)1.0;
- if (fabs(dx1) < (real)1e-4) {
- // Taylor expansion around x=1
- f    = preRes + dx1 * (preDfunc + (real)0.5 * dx1 * preSecDev);
- real dfx = preDfunc + dx1 * preSecDev;
- dfdr = dfx / r0;
- } else if (x < (real)1e-10) {
- f    = (real)1;
- dfdr = (real)0;
- } else {
- real xn = pow(x, rn);
- real xm = pow(x, rm);
- real denom = (real)1 - xm;
- f = ((real)1 - xn) / denom;
- real xnm1 = xn / x;
- real xmm1 = xm / x;
- real xnpm1 = xn * xm / x;
- real dfx = (rm * xmm1 - rn * xnm1 + (rn - rm) * xnpm1)
- / (denom * denom);
- dfdr = dfx / r0;
- }
- cn += f;
-
- real invR = (real)1 / r;
- float gx = (float)(dfdr * dr.x * invR);
- float gy = (float)(dfdr * dr.y * invR);
- float gz = (float)(dfdr * dr.z * invR);
-
- int jacK = firstJacEntry + g1Start + k;
- int jacL = firstJacEntry + g2Start + l;
- jacobianGradsX[jacK] += gx;
- jacobianGradsY[jacK] += gy;
- jacobianGradsZ[jacK] += gz;
- jacobianGradsX[jacL] -= gx;
- jacobianGradsY[jacL] -= gy;
- jacobianGradsZ[jacL] -= gz;
- }
- }
- cvValues[cvIdx] = (double)cn;
+  int g1Start = atomOffsets[2*i], g2Start = atomOffsets[2*i + 1], g2End = atomOffsets[2*i + 2];
+  bool useFirst = (g2Start - g1Start <= g2End - g2Start);
+  int end = useFirst ? g2Start : g2End;
+  double count = 0.0;
+  for (int j = useFirst ? g1Start : g2Start; j < end; j++)
+   count += contactCounts[j];
+  cvValues[firstCVIndex + i] = count;
  }
 }
 )";
@@ -1236,17 +1320,13 @@ KERNEL void cvDRMSD(
 //
 // CV = sum_p w_p * s(d_p; r0_p, nn_p, mm_p)
 // s(d; r0, n, m) = (1 - (d/r0)^n) / (1 - (d/r0)^m) [rational switch]
-// At d = r0 the fraction is 0/0 → L'Hopital gives s = n/m.
+// At d = r0 the fraction is 0/0; the limit is s = n/m with slope
+// n(n-m)/(2 m r0). Evaluated by gluedRationalSwitch (kGeometryFunctions).
 // Jacobian: 2 entries per pair.
 // dCV/dr_A = w_p * (ds/dd) * (-unit_dr)
 // dCV/dr_B = w_p * (ds/dd) * (+unit_dr)
 // ---------------------------------------------------------------------------
 extern const string kContactMapKernelSrc = kGeometryFunctions + R"(
-DEVICE inline real ipow_cm(real x, int n) {
- real r = (real)1.0;
- for (int i = 0; i < n; i++) r *= x;
- return r;
-}
 KERNEL void cvContactMap(
  GLOBAL const real4* RESTRICT posq,
  GLOBAL const int* RESTRICT pairOffsets,
@@ -1278,8 +1358,8 @@ KERNEL void cvContactMap(
  int gpuA = pairAtoms[2*(pStart+p)];
  int gpuB = pairAtoms[2*(pStart+p)+1];
  real r0 = (real)pairParams[4*(pStart+p)];
- int nn = (int) pairParams[4*(pStart+p)+1];
- int mm = (int) pairParams[4*(pStart+p)+2];
+ real rnn = (real)pairParams[4*(pStart+p)+1];
+ real rmm = (real)pairParams[4*(pStart+p)+2];
  real w = (real)pairParams[4*(pStart+p)+3];
 
  real4 pA = posq[gpuA]; real4 pB = posq[gpuB];
@@ -1289,23 +1369,11 @@ KERNEL void cvContactMap(
  real invDist = (dist > (real)1e-10) ? ((real)1.0/dist) : (real)0.0;
  real invR0 = ((real)1.0) / r0;
 
- real x = dist * invR0;
- real xnn = ipow_cm(x, nn);
- real xmm = ipow_cm(x, mm);
- real num = (real)1.0 - xnn;
- real den = (real)1.0 - xmm;
-
- real s, dsdd;
- if (fabs(den) < (real)1e-8) {
- s = (real)nn / (real)mm;
- dsdd = (real)0;
- } else {
- s = num / den;
- real dxnn = (nn > 0) ? (real)nn * ipow_cm(x, nn-1) : (real)0;
- real dxmm = (mm > 0) ? (real)mm * ipow_cm(x, mm-1) : (real)0;
- real dsdx = (-dxnn * den + dxmm * num) / (den * den);
- dsdd = dsdx * invR0;
- }
+ // Overflow-free, cancellation-free rational switch (see gluedRationalSwitch);
+ // in particular the derivative at d == r0 is n(n-m)/(2m r0), not zero.
+ real s, dsdx;
+ gluedRationalSwitch(dist * invR0, rnn, rmm, &s, &dsdx);
+ real dsdd = dsdx * invR0;
  cvVal += w * s;
 
  real coeff = w * dsdd * invDist;
@@ -1695,10 +1763,13 @@ KERNEL void cvPCA(
 // limit). Each residue is defined by 3 atoms whose centroid forms the frame.
 //
 // Implements the full 4-D G-vector with form_factor=[2,2,1/0.3] and
-// user-supplied cutoff (default 2.4 nm). All N*(N-1) ordered pairs
+// user-supplied dimensionless cutoff (default 2.4). All N*(N-1) ordered pairs
 // (i,j) with i≠j contribute; normalization divides by N.
 //
-// Gradient: centroid-only approximation (frame-rotation terms omitted).
+// Gradient: exact. G_ij depends on the centroid separation c_j - c_i and on
+// the local frame (e1,e2,e3) of residue i, which rotates with that residue's
+// three atoms; both dependencies are differentiated (the frame terms by
+// reverse-mode differentiation of the frame construction, once per residue).
 // Reference: Bottaro et al. (2014) Nucleic Acids Res. 42:13306.
 //
 // Two-pass cache: when N ≤ MAX_ERMSD_CACHE_N, stores (sc, co, dG0–3) for
@@ -1731,23 +1802,29 @@ KERNEL void cvErmsd(
  int spare
 ) {
  // Bottaro (2014) form factors f=(2, 2, 1/0.3) — eq. (2) of the paper.
- const float ff0 = 2.0f, ff1 = 2.0f, ff2 = (float)(1.0/0.3);
- const float PI = (float)(3.14159265358979323846);
+ const real ff0 = 2, ff1 = 2, ff2 = (real)(1.0/0.3);
+ const real PI = (real)3.14159265358979323846;
+ const real THIRD = (real)(1.0/3.0);
 
  for (int cvI = GLOBAL_ID; cvI < numCVs; cvI += GLOBAL_SIZE) {
  int N = nResArray[cvI];
  int aStart = atomOffsets[cvI];
  int jBase  = jacOffsets[cvI];
  int gBase  = refGOffsets[cvI];
- float cutoff  = cutoffs[cvI];
- float gamma   = PI / cutoff;
- float maxdist = cutoff / ff0;
+ real cutoff  = cutoffs[cvI];
+ real gamma   = PI / cutoff;
+ real maxdist = cutoff / ff0;
  int   cvIdx   = firstCVIndex + cvI;
 
- float cx[64], cy[64], cz[64];
- float e1x[64], e1y[64], e1z[64];
- float e2x[64], e2y[64], e2z[64];
- float e3x[64], e3y[64], e3z[64];
+ real cx[64], cy[64], cz[64];
+ real e1x[64], e1y[64], e1z[64];
+ real e2x[64], e2y[64], e2z[64];
+ real e3x[64], e3y[64], e3z[64];
+ // Frame intermediates kept for the gradient: a = atom0-center, b = atom1-center,
+ // |a| and |a×b|.
+ real fax[64], fay[64], faz[64];
+ real fbx[64], fby[64], fbz[64];
+ real fla[64], fld[64];
 
  // Build Bottaro local frames: e1=(atom0-center)/|...|, e3=(a×b)/|...|, e2=e3×e1
  for (int i = 0; i < N; i++) {
@@ -1755,26 +1832,30 @@ KERNEL void cvErmsd(
  real4 p0 = posq[ermsdAtoms[ai  ]];
  real4 p1 = posq[ermsdAtoms[ai+1]];
  real4 p2 = posq[ermsdAtoms[ai+2]];
- cx[i] = (p0.x+p1.x+p2.x)*(1.0f/3.0f);
- cy[i] = (p0.y+p1.y+p2.y)*(1.0f/3.0f);
- cz[i] = (p0.z+p1.z+p2.z)*(1.0f/3.0f);
+ cx[i] = (p0.x+p1.x+p2.x)*THIRD;
+ cy[i] = (p0.y+p1.y+p2.y)*THIRD;
+ cz[i] = (p0.z+p1.z+p2.z)*THIRD;
 
- float ax = p0.x-cx[i], ay_v = p0.y-cy[i], az_v = p0.z-cz[i];
- float la = sqrt(ax*ax+ay_v*ay_v+az_v*az_v);
+ real ax = p0.x-cx[i], ay_v = p0.y-cy[i], az_v = p0.z-cz[i];
+ real la = sqrt(ax*ax+ay_v*ay_v+az_v*az_v);
  if (la < 1e-8f) la = 1e-8f;
  e1x[i]=ax/la; e1y[i]=ay_v/la; e1z[i]=az_v/la;
 
- float bx = p1.x-cx[i], by_v = p1.y-cy[i], bz_v = p1.z-cz[i];
- float dx = ay_v*bz_v - az_v*by_v;
- float dy = az_v*bx   - ax*bz_v;
- float dz = ax*by_v   - ay_v*bx;
- float ld = sqrt(dx*dx+dy*dy+dz*dz);
+ real bx = p1.x-cx[i], by_v = p1.y-cy[i], bz_v = p1.z-cz[i];
+ real dx = ay_v*bz_v - az_v*by_v;
+ real dy = az_v*bx   - ax*bz_v;
+ real dz = ax*by_v   - ay_v*bx;
+ real ld = sqrt(dx*dx+dy*dy+dz*dz);
  if (ld < 1e-8f) ld = 1e-8f;
  e3x[i]=dx/ld; e3y[i]=dy/ld; e3z[i]=dz/ld;
 
  e2x[i]=e3y[i]*e1z[i]-e3z[i]*e1y[i];
  e2y[i]=e3z[i]*e1x[i]-e3x[i]*e1z[i];
  e2z[i]=e3x[i]*e1y[i]-e3y[i]*e1x[i];
+
+ fax[i]=ax; fay[i]=ay_v; faz[i]=az_v;
+ fbx[i]=bx; fby[i]=by_v; fbz[i]=bz_v;
+ fla[i]=la; fld[i]=ld;
  }
 
  // Pass 1: accumulate sumSq over all ordered pairs (i,j), i≠j
@@ -1783,26 +1864,26 @@ KERNEL void cvErmsd(
  // can skip sin/cos and the 4 refG global reads.  cSC=-1 is the sentinel
  // for non-contributing pairs (gradient=0).  sc is always ≥0 in [0,π) range.
  bool useCache = (N <= MAX_ERMSD_CACHE_N);
- float cSC[MAX_ERMSD_PAIRS], cCO[MAX_ERMSD_PAIRS];
- float cDG0[MAX_ERMSD_PAIRS], cDG1[MAX_ERMSD_PAIRS];
- float cDG2[MAX_ERMSD_PAIRS], cDG3[MAX_ERMSD_PAIRS];
+ real cSC[MAX_ERMSD_PAIRS], cCO[MAX_ERMSD_PAIRS];
+ real cDG0[MAX_ERMSD_PAIRS], cDG1[MAX_ERMSD_PAIRS];
+ real cDG2[MAX_ERMSD_PAIRS], cDG3[MAX_ERMSD_PAIRS];
  double sumSq = 0.0;
  for (int i = 0; i < N; i++) {
  for (int j = 0; j < N; j++) {
  if (j == i) continue;
  int pIdx = i*(N-1) + (j < i ? j : j-1);
- float drx = cx[j]-cx[i], dry = cy[j]-cy[i], drz = cz[j]-cz[i];
- float dist = sqrt(drx*drx+dry*dry+drz*drz);
- float dG0, dG1, dG2, dG3;
+ real drx = cx[j]-cx[i], dry = cy[j]-cy[i], drz = cz[j]-cz[i];
+ real dist = sqrt(drx*drx+dry*dry+drz*drz);
+ real dG0, dG1, dG2, dG3;
  if (dist < maxdist) {
-  float rt0 = (drx*e1x[i]+dry*e1y[i]+drz*e1z[i])*ff0;
-  float rt1 = (drx*e2x[i]+dry*e2y[i]+drz*e2z[i])*ff1;
-  float rt2 = (drx*e3x[i]+dry*e3y[i]+drz*e3z[i])*ff2;
-  float rtn = sqrt(rt0*rt0+rt1*rt1+rt2*rt2);
-  float G0, G1, G2, G3;
+  real rt0 = (drx*e1x[i]+dry*e1y[i]+drz*e1z[i])*ff0;
+  real rt1 = (drx*e2x[i]+dry*e2y[i]+drz*e2z[i])*ff1;
+  real rt2 = (drx*e3x[i]+dry*e3y[i]+drz*e3z[i])*ff2;
+  real rtn = sqrt(rt0*rt0+rt1*rt1+rt2*rt2);
+  real G0, G1, G2, G3;
   if (rtn > 1e-8f && rtn < cutoff) {
-   float sc = sin(gamma*rtn)/(rtn*gamma);
-   float co = cos(gamma*rtn);
+   real sc = sin(gamma*rtn)/(rtn*gamma);
+   real co = cos(gamma*rtn);
    G0=sc*rt0; G1=sc*rt1; G2=sc*rt2; G3=(1.0f+co)/gamma;
    dG0=G0-refG[gBase+4*pIdx  ]; dG1=G1-refG[gBase+4*pIdx+1];
    dG2=G2-refG[gBase+4*pIdx+2]; dG3=G3-refG[gBase+4*pIdx+3];
@@ -1833,97 +1914,115 @@ KERNEL void cvErmsd(
  double ermsd = sqrt(sumSq / N);
  cvValues[cvIdx] = ermsd;
 
- // Pass 2: Jacobian entries (centroid-only; frame-rotation terms omitted)
- // d(ermsd)/d(diff_ij) = iermsd*(S1 + scal2*J) where:
- //   S1[k] = A*(dG0*ff0*e1[k]+dG1*ff1*e2[k]+dG2*ff2*e3[k])
- //   J[k]  = ff0*rt0*e1[k]+ff1*rt1*e2[k]+ff2*rt2*e3[k]  (= r̃·∂r̃/∂diff)
- //   scal2 = B*dotDGrt - C*dG3,  A=sc, B=(co-sc)/rtn², C=sc*gamma
- float iermsd = (ermsd > 1e-10) ? (float)(1.0/(ermsd*(double)N)) : 0.0f;
+ // Pass 2: Jacobian entries.
+ // With q_k = dE/d(rt_k) = iermsd*(A*dG_k + scal2*rt_k), k=0..2, where
+ //   A = sc, scal2 = B*(dG·rt) - C*dG3, B = (co-sc)/rtn², C = sc*gamma,
+ // and rt_k = ff_k (r·e_k), r = c_j - c_i:
+ //   dE/dr   = Σ_k ff_k q_k e_k      -> -1/3 to each atom of i, +1/3 to each atom of j
+ //   dE/de_k = ff_k q_k r            -> accumulated over j, then pushed back
+ //                                      through the frame of residue i (below).
+ real iermsd = (ermsd > 1e-10) ? (real)(1.0/(ermsd*(double)N)) : 0.0f;
 
  for (int i = 0; i < N; i++) {
+ real E1x = 0.0f, E1y = 0.0f, E1z = 0.0f;   // adjoint of e1_i
+ real E2x = 0.0f, E2y = 0.0f, E2z = 0.0f;   // adjoint of e2_i
+ real E3x = 0.0f, E3y = 0.0f, E3z = 0.0f;   // adjoint of e3_i
  for (int j = 0; j < N; j++) {
  if (j == i) continue;
  int pIdx = i*(N-1) + (j < i ? j : j-1);
- float gFx = 0.0f, gFy = 0.0f, gFz = 0.0f;
+ real gFx = 0.0f, gFy = 0.0f, gFz = 0.0f;
 
+ real drx = cx[j]-cx[i], dry = cy[j]-cy[i], drz = cz[j]-cz[i];
+ real rt0 = (drx*e1x[i]+dry*e1y[i]+drz*e1z[i])*ff0;
+ real rt1 = (drx*e2x[i]+dry*e2y[i]+drz*e2z[i])*ff1;
+ real rt2 = (drx*e3x[i]+dry*e3y[i]+drz*e3z[i])*ff2;
+ real rtn2 = rt0*rt0+rt1*rt1+rt2*rt2;
+ bool contributes = false;
+ real sc = 0.0f, co = 0.0f, dG0 = 0.0f, dG1 = 0.0f, dG2 = 0.0f, dG3 = 0.0f;
  if (useCache) {
   if (cSC[pIdx] >= 0.0f) {
-   float sc = cSC[pIdx], co = cCO[pIdx];
-   float dG0 = cDG0[pIdx], dG1 = cDG1[pIdx];
-   float dG2 = cDG2[pIdx], dG3 = cDG3[pIdx];
-   float drx = cx[j]-cx[i], dry = cy[j]-cy[i], drz = cz[j]-cz[i];
-   float rt0 = (drx*e1x[i]+dry*e1y[i]+drz*e1z[i])*ff0;
-   float rt1 = (drx*e2x[i]+dry*e2y[i]+drz*e2z[i])*ff1;
-   float rt2 = (drx*e3x[i]+dry*e3y[i]+drz*e3z[i])*ff2;
-   float rtn2 = rt0*rt0+rt1*rt1+rt2*rt2;
-   float irnorm2 = (rtn2 > 1e-12f) ? 1.0f/rtn2 : 0.0f;
-   float A = sc;
-   float B = (co-sc)*irnorm2;
-   float C = sc*gamma;
-   float dotDGrt = dG0*rt0+dG1*rt1+dG2*rt2;
-   float scal2 = B*dotDGrt - C*dG3;
-   float S1x = A*(dG0*ff0*e1x[i]+dG1*ff1*e2x[i]+dG2*ff2*e3x[i]);
-   float S1y = A*(dG0*ff0*e1y[i]+dG1*ff1*e2y[i]+dG2*ff2*e3y[i]);
-   float S1z = A*(dG0*ff0*e1z[i]+dG1*ff1*e2z[i]+dG2*ff2*e3z[i]);
-   float Jx = ff0*rt0*e1x[i]+ff1*rt1*e2x[i]+ff2*rt2*e3x[i];
-   float Jy = ff0*rt0*e1y[i]+ff1*rt1*e2y[i]+ff2*rt2*e3y[i];
-   float Jz = ff0*rt0*e1z[i]+ff1*rt1*e2z[i]+ff2*rt2*e3z[i];
-   gFx = iermsd*(S1x+scal2*Jx);
-   gFy = iermsd*(S1y+scal2*Jy);
-   gFz = iermsd*(S1z+scal2*Jz);
+   contributes = true;
+   sc = cSC[pIdx]; co = cCO[pIdx];
+   dG0 = cDG0[pIdx]; dG1 = cDG1[pIdx]; dG2 = cDG2[pIdx]; dG3 = cDG3[pIdx];
   }
-  // cSC<0: non-contributing pair, gF stays 0
+  // cSC<0: non-contributing pair, gradient stays 0
  } else {
-  float drx = cx[j]-cx[i], dry = cy[j]-cy[i], drz = cz[j]-cz[i];
-  float dist = sqrt(drx*drx+dry*dry+drz*drz);
-  if (dist < maxdist) {
-   float rt0 = (drx*e1x[i]+dry*e1y[i]+drz*e1z[i])*ff0;
-   float rt1 = (drx*e2x[i]+dry*e2y[i]+drz*e2z[i])*ff1;
-   float rt2 = (drx*e3x[i]+dry*e3y[i]+drz*e3z[i])*ff2;
-   float rtn = sqrt(rt0*rt0+rt1*rt1+rt2*rt2);
-   if (rtn > 1e-6f && rtn < cutoff) {
-    float sc = sin(gamma*rtn)/(rtn*gamma);
-    float co = cos(gamma*rtn);
-    float dG0 = sc*rt0-refG[gBase+4*pIdx  ];
-    float dG1 = sc*rt1-refG[gBase+4*pIdx+1];
-    float dG2 = sc*rt2-refG[gBase+4*pIdx+2];
-    float dG3 = (1.0f+co)/gamma-refG[gBase+4*pIdx+3];
-    float irnorm2 = 1.0f/(rtn*rtn);
-    float A = sc;
-    float B = (co-sc)*irnorm2;
-    float C = sc*gamma;
-    float dotDGrt = dG0*rt0+dG1*rt1+dG2*rt2;
-    float scal2 = B*dotDGrt - C*dG3;
-    float S1x = A*(dG0*ff0*e1x[i]+dG1*ff1*e2x[i]+dG2*ff2*e3x[i]);
-    float S1y = A*(dG0*ff0*e1y[i]+dG1*ff1*e2y[i]+dG2*ff2*e3y[i]);
-    float S1z = A*(dG0*ff0*e1z[i]+dG1*ff1*e2z[i]+dG2*ff2*e3z[i]);
-    float Jx = ff0*rt0*e1x[i]+ff1*rt1*e2x[i]+ff2*rt2*e3x[i];
-    float Jy = ff0*rt0*e1y[i]+ff1*rt1*e2y[i]+ff2*rt2*e3y[i];
-    float Jz = ff0*rt0*e1z[i]+ff1*rt1*e2z[i]+ff2*rt2*e3z[i];
-    gFx = iermsd*(S1x+scal2*Jx);
-    gFy = iermsd*(S1y+scal2*Jy);
-    gFz = iermsd*(S1z+scal2*Jz);
-   }
+  real dist = sqrt(drx*drx+dry*dry+drz*drz);
+  real rtn = sqrt(rtn2);
+  if (dist < maxdist && rtn > 1e-6f && rtn < cutoff) {
+   contributes = true;
+   sc = sin(gamma*rtn)/(rtn*gamma);
+   co = cos(gamma*rtn);
+   dG0 = sc*rt0-refG[gBase+4*pIdx  ];
+   dG1 = sc*rt1-refG[gBase+4*pIdx+1];
+   dG2 = sc*rt2-refG[gBase+4*pIdx+2];
+   dG3 = (1.0f+co)/gamma-refG[gBase+4*pIdx+3];
   }
+ }
+ if (contributes) {
+  real irnorm2 = (rtn2 > 1e-12f) ? 1.0f/rtn2 : 0.0f;
+  real A = sc;
+  real B = (co-sc)*irnorm2;
+  real C = sc*gamma;
+  real dotDGrt = dG0*rt0+dG1*rt1+dG2*rt2;
+  real scal2 = B*dotDGrt - C*dG3;
+  real q0 = iermsd*(A*dG0 + scal2*rt0)*ff0;   // ff_k q_k
+  real q1 = iermsd*(A*dG1 + scal2*rt1)*ff1;
+  real q2 = iermsd*(A*dG2 + scal2*rt2)*ff2;
+  gFx = q0*e1x[i] + q1*e2x[i] + q2*e3x[i];
+  gFy = q0*e1y[i] + q1*e2y[i] + q2*e3y[i];
+  gFz = q0*e1z[i] + q1*e2z[i] + q2*e3z[i];
+  E1x += q0*drx; E1y += q0*dry; E1z += q0*drz;
+  E2x += q1*drx; E2y += q1*dry; E2z += q1*drz;
+  E3x += q2*drx; E3y += q2*dry; E3z += q2*drz;
  }
 
  int jacPairBase = firstJacEntry + jBase + 6*pIdx;
  // Residue i atoms: center_i = -diff_ij direction
  for (int m = 0; m < 3; m++) {
  jacobianAtomIdx[jacPairBase+m] = ermsdAtoms[aStart+3*i+m];
- jacobianGradsX [jacPairBase+m] = -gFx*(1.0f/3.0f);
- jacobianGradsY [jacPairBase+m] = -gFy*(1.0f/3.0f);
- jacobianGradsZ [jacPairBase+m] = -gFz*(1.0f/3.0f);
+ jacobianGradsX [jacPairBase+m] = -gFx*THIRD;
+ jacobianGradsY [jacPairBase+m] = -gFy*THIRD;
+ jacobianGradsZ [jacPairBase+m] = -gFz*THIRD;
  jacobianCvIdx  [jacPairBase+m] = cvIdx;
  }
  // Residue j atoms: center_j = +diff_ij direction
  for (int m = 0; m < 3; m++) {
  jacobianAtomIdx[jacPairBase+3+m] = ermsdAtoms[aStart+3*j+m];
- jacobianGradsX [jacPairBase+3+m] = +gFx*(1.0f/3.0f);
- jacobianGradsY [jacPairBase+3+m] = +gFy*(1.0f/3.0f);
- jacobianGradsZ [jacPairBase+3+m] = +gFz*(1.0f/3.0f);
+ jacobianGradsX [jacPairBase+3+m] = +gFx*THIRD;
+ jacobianGradsY [jacPairBase+3+m] = +gFy*THIRD;
+ jacobianGradsZ [jacPairBase+3+m] = +gFz*THIRD;
  jacobianCvIdx  [jacPairBase+3+m] = cvIdx;
  }
+ }
+
+ // Frame-rotation terms of residue i: reverse-mode through
+ //   e2 = e3 × e1,  e3 = d/|d|,  d = a × b,  e1 = a/|a|,
+ //   a = p0 - c,  b = p1 - c,  c = (p0+p1+p2)/3.
+ if (N > 1) {
+ // e2 = e3 × e1
+ E3x += e1y[i]*E2z - e1z[i]*E2y;  E3y += e1z[i]*E2x - e1x[i]*E2z;  E3z += e1x[i]*E2y - e1y[i]*E2x;
+ E1x += E2y*e3z[i] - E2z*e3y[i];  E1y += E2z*e3x[i] - E2x*e3z[i];  E1z += E2x*e3y[i] - E2y*e3x[i];
+ // e1 = a/|a|
+ real p1 = E1x*e1x[i] + E1y*e1y[i] + E1z*e1z[i];
+ real ila = 1.0f/fla[i];
+ real aBx = (E1x - p1*e1x[i])*ila, aBy = (E1y - p1*e1y[i])*ila, aBz = (E1z - p1*e1z[i])*ila;
+ // e3 = d/|d|
+ real p3 = E3x*e3x[i] + E3y*e3y[i] + E3z*e3z[i];
+ real ild = 1.0f/fld[i];
+ real dBx = (E3x - p3*e3x[i])*ild, dBy = (E3y - p3*e3y[i])*ild, dBz = (E3z - p3*e3z[i])*ild;
+ // d = a × b
+ aBx += fby[i]*dBz - fbz[i]*dBy;  aBy += fbz[i]*dBx - fbx[i]*dBz;  aBz += fbx[i]*dBy - fby[i]*dBx;
+ real bBx = dBy*faz[i] - dBz*fay[i];
+ real bBy = dBz*fax[i] - dBx*faz[i];
+ real bBz = dBx*fay[i] - dBy*fax[i];
+ // a = p0 - c, b = p1 - c
+ real mBx = (aBx + bBx)*THIRD, mBy = (aBy + bBy)*THIRD, mBz = (aBz + bBz)*THIRD;
+ // Added to the residue-i slots of this residue's first ordered pair.
+ int jb = firstJacEntry + jBase + 6*(i*(N-1));
+ jacobianGradsX[jb  ] += aBx - mBx;  jacobianGradsY[jb  ] += aBy - mBy;  jacobianGradsZ[jb  ] += aBz - mBz;
+ jacobianGradsX[jb+1] += bBx - mBx;  jacobianGradsY[jb+1] += bBy - mBy;  jacobianGradsZ[jb+1] += bBz - mBz;
+ jacobianGradsX[jb+2] += -mBx;       jacobianGradsY[jb+2] += -mBy;       jacobianGradsZ[jb+2] += -mBz;
  }
  }
  }
@@ -1934,10 +2033,11 @@ KERNEL void cvErmsd(
 // Cremer-Pople ring puckering CV kernel.
 //
 // One thread per puckering CV. Supports 5- and 6-membered rings.
-// Fixed-normal Jacobian approximation (treat n̂ as constant — dominant term).
+// Gradients are exact: the six-ring branch includes the dependence of the mean
+// plane normal and of the ring centre on the atom positions.
 //
-// For N=5: output components — 0=Q, 1=φ
-// For N=6: output components — 0=Q, 1=θ, 2=φ
+// For N=5: output components — 0=Q, 1=φ   (torsion-based, Huang et al. 2014)
+// For N=6: output components — 0=Q, 1=θ, 2=φ (Cremer & Pople 1975)
 // ---------------------------------------------------------------------------
 extern const string kPuckeringKernelSrc = R"(
 KERNEL void cvPuckering(
@@ -2148,10 +2248,38 @@ KERNEL void cvPuckering(
  for (int j = 0; j < 6; j++) jacS6[j] = 0.0f;
  }
  }
+ // Exact gradient. With w_j = dCV/dz_j (jacS6), z_j = d_j·n̂, n̂ = m/|m|,
+ // m = S×C, S = Σ_j d_j sin(2πj/N), C = Σ_j d_j cos(2πj/N), d_j = r_j - centroid:
+ //   dCV = Σ_j w_j (dd_j·n̂) + g·dn̂,            g = Σ_j w_j d_j
+ //   g·dn̂ = h·dm,  h = (g - (g·n̂)n̂)/|m|      (dn̂ is perpendicular to n̂)
+ //   h·dm = dS·(C×h) + dC·(h×S)
+ // so dCV/dd_j = w_j n̂ + sin_j (C×h) + cos_j (h×S), and since d_j depends on
+ // every ring atom through the centroid, dCV/dr_k = dCV/dd_k - mean_j(dCV/dd_j).
+ // (The first term alone is the fixed-normal approximation, which is off by
+ // several percent for a puckered ring.)
+ real gx6 = 0, gy6 = 0, gz6 = 0;
  for (int j = 0; j < 6; j++) {
- jacGradX[j] = jacS6[j]*(float)nx;
- jacGradY[j] = jacS6[j]*(float)ny;
- jacGradZ[j] = jacS6[j]*(float)nz;
+ gx6 += (real)jacS6[j]*dx[j]; gy6 += (real)jacS6[j]*dy[j]; gz6 += (real)jacS6[j]*dz[j];
+ }
+ real gn6 = gx6*nx + gy6*ny + gz6*nz;
+ real hx6 = (gx6 - gn6*nx)*invNlen, hy6 = (gy6 - gn6*ny)*invNlen, hz6 = (gz6 - gn6*nz)*invNlen;
+ real chx = Cy2*hz6 - Cz2*hy6, chy = Cz2*hx6 - Cx2*hz6, chz = Cx2*hy6 - Cy2*hx6; // C × h
+ real hsx = hy6*Sz - hz6*Sy,   hsy = hz6*Sx - hx6*Sz,   hsz = hx6*Sy - hy6*Sx;   // h × S
+ real Gx6[6], Gy6[6], Gz6[6];
+ real mgx = 0, mgy = 0, mgz = 0;
+ for (int j = 0; j < 6; j++) {
+ real ang = (real)(2.0*3.14159265358979323846) * (real)j / (real)6;
+ real sj = sin(ang), cj = cos(ang);
+ Gx6[j] = (real)jacS6[j]*nx + sj*chx + cj*hsx;
+ Gy6[j] = (real)jacS6[j]*ny + sj*chy + cj*hsy;
+ Gz6[j] = (real)jacS6[j]*nz + sj*chz + cj*hsz;
+ mgx += Gx6[j]; mgy += Gy6[j]; mgz += Gz6[j];
+ }
+ mgx *= invN; mgy *= invN; mgz *= invN;
+ for (int j = 0; j < 6; j++) {
+ jacGradX[j] = (float)(Gx6[j] - mgx);
+ jacGradY[j] = (float)(Gy6[j] - mgy);
+ jacGradZ[j] = (float)(Gz6[j] - mgz);
  }
  }
 
@@ -2172,38 +2300,63 @@ KERNEL void cvPuckering(
 // Secondary structure CV kernel (ALPHARMSD, ANTIBETARMSD, PARABETARMSD).
 //
 // 5 backbone atoms per residue (N, CA, CB, C, O) × 6 residues = 30 atoms per window.
-// Templates: ideal backbone geometry, pre-centered to origin (nm).
-// Derived from Engh & Huber (1991) Acta Cryst. A47:392 bond lengths/angles
-// and Pauling & Corey (1951) backbone dihedrals, via tools/gen_secstr_templates.py.
+// Templates (nm), written by tools/gen_secstr_templates.py:
+//   alpha helix: Engh & Huber (1991) Acta Cryst. A47:392 bond lengths/angles and
+//     Pauling & Corey (1951) backbone dihedrals;
+//   beta sheets: averages of real hydrogen-bonded strand pairs from crystal
+//     structures. Untwisted strands placed side by side (used previously) have the
+//     wrong pairing and score real sheets close to 0.
 //
 // Subtype 0 = alpha helix:  N*5 backbone atoms, numWindows = N/5−5, stride = 5
 // Subtype 1 = antibeta:     30*W backbone atoms (strand pairs), stride = 30
 // Subtype 2 = parabeta:     30*W backbone atoms (strand pairs), stride = 30
-//   Parabeta has two reference structures; minimum RMSD is used per window.
+//   Parabeta has two reference structures; the smaller deviation is used per window.
 //
-// Jacobian: 30 entries per window at firstJacEntry + (wBase+w)*30 + k.
+// Metric (PLUMED's default TYPE=DRMSD): for each window the distance RMSD
+//   r = sqrt( (1/P) Σ_{a<b} (d_ab − d_ab^ref)² )
+// over the P atom pairs whose template distance exceeds 0.17 nm (i.e. all pairs
+// that are not covalently bonded), with minimum-image distances when the force
+// is periodic. It depends only on interatomic distances, so the CV is invariant
+// under rotation and translation of the molecule. (A Cartesian RMSD without
+// rotational fit, as used previously, goes to zero for an ideal helix that is
+// merely tilted by ~20° relative to the template.)
+//   CV = Σ_windows s(r/r0),  s(x) = (1 − x^n)/(1 − x^m)   (default n=8, m=12, r0=0.08 nm)
+// evaluated with gluedRationalSwitch, which is smooth through x = 1.
+//
+// One thread per window (the pair loop is 435 pairs); cvSecondaryStructureSum
+// then adds the window values of each CV.
+// Jacobian: 30 entries per window at firstJacEntry + window*30 + k.
 // ---------------------------------------------------------------------------
-extern const string kSecondaryStructureKernelSrc = R"(
+extern const string kSecondaryStructureKernelSrc = kGeometryFunctions + R"(
 KERNEL void cvSecondaryStructure(
  GLOBAL const real4* RESTRICT posq,
  GLOBAL const int* RESTRICT ssAtoms,
  GLOBAL const int* RESTRICT atomOffsets,
  GLOBAL const int* RESTRICT windowOffsets,
- GLOBAL const float* RESTRICT ssParams,
- int numSsCVs,
+ GLOBAL const float* RESTRICT ssParams,     // [subtype, r0, n, m] per CV
+ GLOBAL const int* RESTRICT windowCV,       // CV (local index) owning each window
+ int numWindows,
  int firstCVIndex,
  int firstJacEntry,
- GLOBAL double* RESTRICT cvValues,
+ GLOBAL double* RESTRICT windowVals,
  GLOBAL int* RESTRICT jacobianAtomIdx,
  GLOBAL float* RESTRICT jacobianGradsX,
  GLOBAL float* RESTRICT jacobianGradsY,
  GLOBAL float* RESTRICT jacobianGradsZ,
  GLOBAL int* RESTRICT jacobianCvIdx,
- int spare
+ real4 boxSize,
+ real4 invBoxSize,
+ real4 boxVecX,
+ real4 boxVecY,
+ real4 boxVecZ,
+ int periodic
 ) {
- for (int cvI = GLOBAL_ID; cvI < numSsCVs; cvI += GLOBAL_SIZE) {
- int subtype = (int)ssParams[2*cvI];
- float r0 = ssParams[2*cvI + 1];
+ for (int gw = GLOBAL_ID; gw < numWindows; gw += GLOBAL_SIZE) {
+ int cvI = windowCV[gw];
+ int subtype = (int)(ssParams[4*cvI] + 0.5f);
+ real r0 = (real)ssParams[4*cvI + 1];
+ real rn = (real)ssParams[4*cvI + 2];
+ real rm = (real)ssParams[4*cvI + 3];
 
  // Load template 1 (pre-centered, nm)
  float tx1[30], ty1[30], tz1[30];
@@ -2242,195 +2395,239 @@ KERNEL void cvSecondaryStructure(
   tx1[28]=0.193480f; ty1[28]=0.370855f; tz1[28]=0.260583f;
   tx1[29]=0.270836f; ty1[29]=0.453949f; tz1[29]=0.307657f;
  } else if (subtype == 1) {
-  // Antiparallel beta sheet — Engh & Huber (1991) geometry,
-  // Pauling & Corey (1951) phi=-139 deg, psi=135 deg; interstrand ~4.72 A.
-  // Generated by tools/gen_secstr_templates.py via NERF algorithm (Parsons 2005).
-  tx1[ 0]=-0.425640f; ty1[ 0]=-0.251248f; tz1[ 0]=-0.266352f;
-  tx1[ 1]=-0.279840f; ty1[ 1]=-0.251248f; tz1[ 1]=-0.266352f;
-  tx1[ 2]=-0.226574f; ty1[ 2]=-0.322481f; tz1[ 2]=-0.389733f;
-  tx1[ 3]=-0.224693f; ty1[ 3]=-0.109068f; tz1[ 3]=-0.266352f;
-  tx1[ 4]=-0.271530f; ty1[ 4]=-0.023403f; tz1[ 4]=-0.340999f;
-  tx1[ 5]=-0.124861f; ty1[ 5]=-0.084855f; tz1[ 5]=-0.182033f;
-  tx1[ 6]=-0.063166f; ty1[ 6]=0.046879f; tz1[ 6]=-0.172151f;
-  tx1[ 7]=-0.115927f; ty1[ 7]=0.121419f; tz1[ 7]=-0.050519f;
-  tx1[ 8]=0.088359f; ty1[ 8]=0.035953f; tz1[ 8]=-0.158845f;
-  tx1[ 9]=0.139075f; ty1[ 9]=-0.045405f; tz1[ 9]=-0.081949f;
-  tx1[10]=0.160002f; ty1[10]=0.118559f; tz1[10]=-0.234384f;
-  tx1[11]=0.305766f; ty1[11]=0.118334f; tz1[11]=-0.231173f;
-  tx1[12]=0.361565f; ty1[12]=0.042782f; tz1[12]=-0.350809f;
-  tx1[13]=0.361228f; ty1[13]=0.260343f; tz1[13]=-0.234884f;
-  tx1[14]=0.316237f; ty1[14]=0.343440f; tz1[14]=-0.313467f;
-  tx1[15]=-0.160002f; ty1[15]=0.118559f; tz1[15]=0.237616f;
-  tx1[16]=-0.305766f; ty1[16]=0.118334f; tz1[16]=0.240827f;
-  tx1[17]=-0.361565f; ty1[17]=0.042782f; tz1[17]=0.121191f;
-  tx1[18]=-0.361228f; ty1[18]=0.260343f; tz1[18]=0.237116f;
-  tx1[19]=-0.316237f; ty1[19]=0.343440f; tz1[19]=0.158533f;
-  tx1[20]=0.124861f; ty1[20]=-0.084855f; tz1[20]=0.289967f;
-  tx1[21]=0.063166f; ty1[21]=0.046879f; tz1[21]=0.299849f;
-  tx1[22]=0.115927f; ty1[22]=0.121419f; tz1[22]=0.421481f;
-  tx1[23]=-0.088359f; ty1[23]=0.035953f; tz1[23]=0.313155f;
-  tx1[24]=-0.139075f; ty1[24]=-0.045405f; tz1[24]=0.390051f;
-  tx1[25]=0.425640f; ty1[25]=-0.251248f; tz1[25]=0.205648f;
-  tx1[26]=0.279840f; ty1[26]=-0.251248f; tz1[26]=0.205648f;
-  tx1[27]=0.226574f; ty1[27]=-0.322481f; tz1[27]=0.082267f;
-  tx1[28]=0.224693f; ty1[28]=-0.109068f; tz1[28]=0.205648f;
-  tx1[29]=0.271530f; ty1[29]=-0.023403f; tz1[29]=0.131001f;
+  // Antiparallel beta sheet — average of 124 strand pairs from high-resolution
+  // crystal structures (tools/gen_secstr_templates.py). Residue i of strand 1 pairs
+  // with residue j+2 of strand 2 and i+2 with j, each through two hydrogen bonds.
+  tx1[ 0]=0.363104f; ty1[ 0]=0.292565f; tz1[ 0]=0.048981f;
+  tx1[ 1]=0.236364f; ty1[ 1]=0.339041f; tz1[ 1]=0.003426f;
+  tx1[ 2]=0.237862f; ty1[ 2]=0.357644f; tz1[ 2]=-0.142702f;
+  tx1[ 3]=0.129654f; ty1[ 3]=0.239572f; tz1[ 3]=0.041099f;
+  tx1[ 4]=0.152648f; ty1[ 4]=0.121807f; tz1[ 4]=0.033510f;
+  tx1[ 5]=0.015209f; ty1[ 5]=0.287120f; tz1[ 5]=0.080813f;
+  tx1[ 6]=-0.096645f; ty1[ 6]=0.201701f; tz1[ 6]=0.115011f;
+  tx1[ 7]=-0.138624f; ty1[ 7]=0.224016f; tz1[ 7]=0.256754f;
+  tx1[ 8]=-0.211228f; ty1[ 8]=0.233140f; tz1[ 8]=0.023492f;
+  tx1[ 9]=-0.239836f; ty1[ 9]=0.348653f; tz1[ 9]=-0.001586f;
+  tx1[10]=-0.274337f; ty1[10]=0.131302f; tz1[10]=-0.025869f;
+  tx1[11]=-0.388266f; ty1[11]=0.147192f; tz1[11]=-0.110661f;
+  tx1[12]=-0.359532f; ty1[12]=0.103566f; tz1[12]=-0.247341f;
+  tx1[13]=-0.500147f; ty1[13]=0.066216f; tz1[13]=-0.057709f;
+  tx1[14]=-0.484364f; ty1[14]=-0.044339f; tz1[14]=-0.017218f;
+  tx1[15]=-0.363104f; ty1[15]=-0.292565f; tz1[15]=0.048981f;
+  tx1[16]=-0.236364f; ty1[16]=-0.339041f; tz1[16]=0.003426f;
+  tx1[17]=-0.237862f; ty1[17]=-0.357644f; tz1[17]=-0.142702f;
+  tx1[18]=-0.129654f; ty1[18]=-0.239572f; tz1[18]=0.041099f;
+  tx1[19]=-0.152648f; ty1[19]=-0.121807f; tz1[19]=0.033510f;
+  tx1[20]=-0.015209f; ty1[20]=-0.287120f; tz1[20]=0.080813f;
+  tx1[21]=0.096645f; ty1[21]=-0.201701f; tz1[21]=0.115011f;
+  tx1[22]=0.138624f; ty1[22]=-0.224016f; tz1[22]=0.256754f;
+  tx1[23]=0.211228f; ty1[23]=-0.233140f; tz1[23]=0.023492f;
+  tx1[24]=0.239836f; ty1[24]=-0.348653f; tz1[24]=-0.001586f;
+  tx1[25]=0.274337f; ty1[25]=-0.131302f; tz1[25]=-0.025869f;
+  tx1[26]=0.388266f; ty1[26]=-0.147192f; tz1[26]=-0.110661f;
+  tx1[27]=0.359532f; ty1[27]=-0.103566f; tz1[27]=-0.247341f;
+  tx1[28]=0.500147f; ty1[28]=-0.066216f; tz1[28]=-0.057709f;
+  tx1[29]=0.484364f; ty1[29]=0.044339f; tz1[29]=-0.017218f;
  } else {
-  // Parallel beta sheet template 1 — Engh & Huber (1991) geometry,
-  // Pauling & Corey (1951) phi=-119 deg, psi=113 deg; interstrand ~4.85 A.
-  // Generated by tools/gen_secstr_templates.py via NERF algorithm (Parsons 2005).
-  tx1[ 0]=-0.404229f; ty1[ 0]=-0.251661f; tz1[ 0]=-0.285656f;
-  tx1[ 1]=-0.258429f; ty1[ 1]=-0.251661f; tz1[ 1]=-0.285656f;
-  tx1[ 2]=-0.205163f; ty1[ 2]=-0.322895f; tz1[ 2]=-0.409037f;
-  tx1[ 3]=-0.203282f; ty1[ 3]=-0.109482f; tz1[ 3]=-0.285656f;
-  tx1[ 4]=-0.218981f; ty1[ 4]=-0.035894f; tz1[ 4]=-0.382830f;
-  tx1[ 5]=-0.138623f; ty1[ 5]=-0.071626f; tz1[ 5]=-0.175890f;
-  tx1[ 6]=-0.081050f; ty1[ 6]=0.061707f; tz1[ 6]=-0.163026f;
-  tx1[ 7]=-0.140756f; ty1[ 7]=0.134192f; tz1[ 7]=-0.043379f;
-  tx1[ 8]=0.070052f; ty1[ 8]=0.054890f; tz1[ 8]=-0.143591f;
-  tx1[ 9]=0.118230f; ty1[ 9]=0.007037f; tz1[ 9]=-0.041154f;
-  tx1[10]=0.144204f; ty1[10]=0.103144f; tz1[10]=-0.242765f;
-  tx1[11]=0.289880f; ty1[11]=0.102619f; tz1[11]=-0.236768f;
-  tx1[12]=0.347698f; ty1[12]=0.023593f; tz1[12]=-0.353157f;
-  tx1[13]=0.345858f; ty1[13]=0.244319f; tz1[13]=-0.243392f;
-  tx1[14]=0.334593f; ty1[14]=0.311720f; tz1[14]=-0.345542f;
-  tx1[15]=-0.404229f; ty1[15]=-0.251661f; tz1[15]=0.199344f;
-  tx1[16]=-0.258429f; ty1[16]=-0.251661f; tz1[16]=0.199344f;
-  tx1[17]=-0.205163f; ty1[17]=-0.322895f; tz1[17]=0.075963f;
-  tx1[18]=-0.203282f; ty1[18]=-0.109482f; tz1[18]=0.199344f;
-  tx1[19]=-0.218981f; ty1[19]=-0.035894f; tz1[19]=0.102170f;
-  tx1[20]=-0.138623f; ty1[20]=-0.071626f; tz1[20]=0.309110f;
-  tx1[21]=-0.081050f; ty1[21]=0.061707f; tz1[21]=0.321974f;
-  tx1[22]=-0.140756f; ty1[22]=0.134192f; tz1[22]=0.441621f;
-  tx1[23]=0.070052f; ty1[23]=0.054890f; tz1[23]=0.341409f;
-  tx1[24]=0.118230f; ty1[24]=0.007037f; tz1[24]=0.443846f;
-  tx1[25]=0.144204f; ty1[25]=0.103144f; tz1[25]=0.242235f;
-  tx1[26]=0.289880f; ty1[26]=0.102619f; tz1[26]=0.248232f;
-  tx1[27]=0.347698f; ty1[27]=0.023593f; tz1[27]=0.131843f;
-  tx1[28]=0.345858f; ty1[28]=0.244319f; tz1[28]=0.241608f;
-  tx1[29]=0.334593f; ty1[29]=0.311720f; tz1[29]=0.139458f;
+  // Parallel beta sheet, reference 1 — average of 213 strand pairs from
+  // high-resolution crystal structures (tools/gen_secstr_templates.py). The middle
+  // residue of strand 2 is hydrogen-bonded to the first and last residue of strand 1.
+  tx1[ 0]=-0.501506f; ty1[ 0]=-0.097349f; tz1[ 0]=0.045084f;
+  tx1[ 1]=-0.422213f; ty1[ 1]=-0.165957f; tz1[ 1]=-0.008309f;
+  tx1[ 2]=-0.444312f; ty1[ 2]=-0.150187f; tz1[ 2]=-0.128116f;
+  tx1[ 3]=-0.281761f; ty1[ 3]=-0.139631f; tz1[ 3]=0.034565f;
+  tx1[ 4]=-0.239373f; ty1[ 4]=-0.027735f; tz1[ 4]=0.033551f;
+  tx1[ 5]=-0.212284f; ty1[ 5]=-0.241762f; tz1[ 5]=0.073670f;
+  tx1[ 6]=-0.076176f; ty1[ 6]=-0.230476f; tz1[ 6]=0.115890f;
+  tx1[ 7]=-0.059791f; ty1[ 7]=-0.286754f; tz1[ 7]=0.252760f;
+  tx1[ 8]=0.009560f; ty1[ 8]=-0.306224f; tz1[ 8]=0.020091f;
+  tx1[ 9]=-0.015380f; ty1[ 9]=-0.420776f; tz1[ 9]=-0.005427f;
+  tx1[10]=0.108381f; ty1[10]=-0.241529f; tz1[10]=-0.033044f;
+  tx1[11]=0.198818f; ty1[11]=-0.302530f; tz1[11]=-0.124927f;
+  tx1[12]=0.203345f; ty1[12]=-0.237614f; tz1[12]=-0.240294f;
+  tx1[13]=0.326067f; ty1[13]=-0.307815f; tz1[13]=-0.079282f;
+  tx1[14]=0.375244f; ty1[14]=-0.229235f; tz1[14]=-0.044695f;
+  tx1[15]=-0.368716f; ty1[15]=0.356280f; tz1[15]=-0.066465f;
+  tx1[16]=-0.274840f; ty1[16]=0.276040f; tz1[16]=-0.094675f;
+  tx1[17]=-0.256626f; ty1[17]=0.278308f; tz1[17]=-0.225088f;
+  tx1[18]=-0.149126f; ty1[18]=0.311462f; tz1[18]=-0.019899f;
+  tx1[19]=-0.107987f; ty1[19]=0.424334f; tz1[19]=-0.018813f;
+  tx1[20]=-0.091098f; ty1[20]=0.215752f; tz1[20]=0.043134f;
+  tx1[21]=0.031074f; ty1[21]=0.235750f; tz1[21]=0.116973f;
+  tx1[22]=0.012499f; ty1[22]=0.198381f; tz1[22]=0.260541f;
+  tx1[23]=0.138903f; ty1[23]=0.151023f; tz1[23]=0.055824f;
+  tx1[24]=0.120053f; ty1[24]=0.033947f; tz1[24]=0.033897f;
+  tx1[25]=0.249252f; ty1[25]=0.211131f; tz1[25]=0.026919f;
+  tx1[26]=0.360125f; ty1[26]=0.141286f; tz1[26]=-0.030752f;
+  tx1[27]=0.403018f; ty1[27]=0.198168f; tz1[27]=-0.141806f;
+  tx1[28]=0.463130f; ty1[28]=0.136154f; tz1[28]=0.051908f;
+  tx1[29]=0.501720f; ty1[29]=0.217557f; tz1[29]=0.096783f;
  }
 
- // Parallel beta sheet template 2 — Engh & Huber (1991) geometry,
- // register-shifted (strand 2 displaced one residue rise ~3.4 A along strand).
- // Generated by tools/gen_secstr_templates.py via NERF algorithm (Parsons 2005).
+ // Parallel beta sheet, reference 2 — reference 1 with the two strands exchanged.
  float tx2[30], ty2[30], tz2[30];
  if (subtype == 2) {
-  tx2[ 0]=-0.574229f; ty2[ 0]=-0.251661f; tz2[ 0]=-0.285656f;
-  tx2[ 1]=-0.428429f; ty2[ 1]=-0.251661f; tz2[ 1]=-0.285656f;
-  tx2[ 2]=-0.375163f; ty2[ 2]=-0.322895f; tz2[ 2]=-0.409037f;
-  tx2[ 3]=-0.373282f; ty2[ 3]=-0.109482f; tz2[ 3]=-0.285656f;
-  tx2[ 4]=-0.388981f; ty2[ 4]=-0.035894f; tz2[ 4]=-0.382830f;
-  tx2[ 5]=-0.308623f; ty2[ 5]=-0.071626f; tz2[ 5]=-0.175890f;
-  tx2[ 6]=-0.251050f; ty2[ 6]=0.061707f; tz2[ 6]=-0.163026f;
-  tx2[ 7]=-0.310756f; ty2[ 7]=0.134192f; tz2[ 7]=-0.043379f;
-  tx2[ 8]=-0.099948f; ty2[ 8]=0.054890f; tz2[ 8]=-0.143591f;
-  tx2[ 9]=-0.051770f; ty2[ 9]=0.007037f; tz2[ 9]=-0.041154f;
-  tx2[10]=-0.025796f; ty2[10]=0.103144f; tz2[10]=-0.242765f;
-  tx2[11]=0.119880f; ty2[11]=0.102619f; tz2[11]=-0.236768f;
-  tx2[12]=0.177698f; ty2[12]=0.023593f; tz2[12]=-0.353157f;
-  tx2[13]=0.175858f; ty2[13]=0.244319f; tz2[13]=-0.243392f;
-  tx2[14]=0.164593f; ty2[14]=0.311720f; tz2[14]=-0.345542f;
-  tx2[15]=-0.234229f; ty2[15]=-0.251661f; tz2[15]=0.199344f;
-  tx2[16]=-0.088429f; ty2[16]=-0.251661f; tz2[16]=0.199344f;
-  tx2[17]=-0.035163f; ty2[17]=-0.322895f; tz2[17]=0.075963f;
-  tx2[18]=-0.033282f; ty2[18]=-0.109482f; tz2[18]=0.199344f;
-  tx2[19]=-0.048981f; ty2[19]=-0.035894f; tz2[19]=0.102170f;
-  tx2[20]=0.031377f; ty2[20]=-0.071626f; tz2[20]=0.309110f;
-  tx2[21]=0.088950f; ty2[21]=0.061707f; tz2[21]=0.321974f;
-  tx2[22]=0.029244f; ty2[22]=0.134192f; tz2[22]=0.441621f;
-  tx2[23]=0.240052f; ty2[23]=0.054890f; tz2[23]=0.341409f;
-  tx2[24]=0.288230f; ty2[24]=0.007037f; tz2[24]=0.443846f;
-  tx2[25]=0.314204f; ty2[25]=0.103144f; tz2[25]=0.242235f;
-  tx2[26]=0.459880f; ty2[26]=0.102619f; tz2[26]=0.248232f;
-  tx2[27]=0.517698f; ty2[27]=0.023593f; tz2[27]=0.131843f;
-  tx2[28]=0.515858f; ty2[28]=0.244319f; tz2[28]=0.241608f;
-  tx2[29]=0.504593f; ty2[29]=0.311720f; tz2[29]=0.139458f;
+  tx2[ 0]=-0.368716f; ty2[ 0]=0.356280f; tz2[ 0]=-0.066465f;
+  tx2[ 1]=-0.274840f; ty2[ 1]=0.276040f; tz2[ 1]=-0.094675f;
+  tx2[ 2]=-0.256626f; ty2[ 2]=0.278308f; tz2[ 2]=-0.225088f;
+  tx2[ 3]=-0.149126f; ty2[ 3]=0.311462f; tz2[ 3]=-0.019899f;
+  tx2[ 4]=-0.107987f; ty2[ 4]=0.424334f; tz2[ 4]=-0.018813f;
+  tx2[ 5]=-0.091098f; ty2[ 5]=0.215752f; tz2[ 5]=0.043134f;
+  tx2[ 6]=0.031074f; ty2[ 6]=0.235750f; tz2[ 6]=0.116973f;
+  tx2[ 7]=0.012499f; ty2[ 7]=0.198381f; tz2[ 7]=0.260541f;
+  tx2[ 8]=0.138903f; ty2[ 8]=0.151023f; tz2[ 8]=0.055824f;
+  tx2[ 9]=0.120053f; ty2[ 9]=0.033947f; tz2[ 9]=0.033897f;
+  tx2[10]=0.249252f; ty2[10]=0.211131f; tz2[10]=0.026919f;
+  tx2[11]=0.360125f; ty2[11]=0.141286f; tz2[11]=-0.030752f;
+  tx2[12]=0.403018f; ty2[12]=0.198168f; tz2[12]=-0.141806f;
+  tx2[13]=0.463130f; ty2[13]=0.136154f; tz2[13]=0.051908f;
+  tx2[14]=0.501720f; ty2[14]=0.217557f; tz2[14]=0.096783f;
+  tx2[15]=-0.501506f; ty2[15]=-0.097349f; tz2[15]=0.045084f;
+  tx2[16]=-0.422213f; ty2[16]=-0.165957f; tz2[16]=-0.008309f;
+  tx2[17]=-0.444312f; ty2[17]=-0.150187f; tz2[17]=-0.128116f;
+  tx2[18]=-0.281761f; ty2[18]=-0.139631f; tz2[18]=0.034565f;
+  tx2[19]=-0.239373f; ty2[19]=-0.027735f; tz2[19]=0.033551f;
+  tx2[20]=-0.212284f; ty2[20]=-0.241762f; tz2[20]=0.073670f;
+  tx2[21]=-0.076176f; ty2[21]=-0.230476f; tz2[21]=0.115890f;
+  tx2[22]=-0.059791f; ty2[22]=-0.286754f; tz2[22]=0.252760f;
+  tx2[23]=0.009560f; ty2[23]=-0.306224f; tz2[23]=0.020091f;
+  tx2[24]=-0.015380f; ty2[24]=-0.420776f; tz2[24]=-0.005427f;
+  tx2[25]=0.108381f; ty2[25]=-0.241529f; tz2[25]=-0.033044f;
+  tx2[26]=0.198818f; ty2[26]=-0.302530f; tz2[26]=-0.124927f;
+  tx2[27]=0.203345f; ty2[27]=-0.237614f; tz2[27]=-0.240294f;
+  tx2[28]=0.326067f; ty2[28]=-0.307815f; tz2[28]=-0.079282f;
+  tx2[29]=0.375244f; ty2[29]=-0.229235f; tz2[29]=-0.044695f;
  }
 
- int aStart = atomOffsets[cvI];
- int aEnd = atomOffsets[cvI + 1];
- int N = aEnd - aStart;
- // Alpha: stride 5 (one residue), numWindows = N/5 - 5
- // Beta:  stride 30 (one pair of 3-residue strands), numWindows = N/30
+ // Alpha: stride 5 atoms (one residue); beta: stride 30 (one strand pair).
  int stride = (subtype == 0) ? 5 : 30;
- int numWindows = (subtype == 0) ? (N/5 - 5) : (N / 30);
- int wBase = windowOffsets[cvI];
+ int w = gw - windowOffsets[cvI];
+ int wStart = atomOffsets[cvI] + w * stride;
  int cvIdx = firstCVIndex + cvI;
 
- double cvVal = 0.0;
-
- for (int w = 0; w < numWindows; w++) {
- int wStart = aStart + w * stride;
-
- // Load 30 atom positions and compute COM
- float px[30], py[30], pz[30];
- float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+ real px[30], py[30], pz[30];
  for (int k = 0; k < 30; k++) {
   real4 p = posq[ssAtoms[wStart + k]];
-  px[k] = (float)p.x; py[k] = (float)p.y; pz[k] = (float)p.z;
-  cx += px[k]; cy += py[k]; cz += pz[k];
+  px[k] = p.x; py[k] = p.y; pz[k] = p.z;
  }
- cx *= (1.0f/30.0f); cy *= (1.0f/30.0f); cz *= (1.0f/30.0f);
- for (int k = 0; k < 30; k++) { px[k] -= cx; py[k] -= cy; pz[k] -= cz; }
 
- // MSD vs template 1
- float msd1 = 0.0f;
+ // Distance RMSD against template 1 (and template 2 for parallel beta), with the
+ // unnormalised gradient  g_k = Σ_pairs (d − d_ref) · ∂d/∂r_k  accumulated alongside.
+ const real BOND2 = (real)(0.17*0.17);   // pairs closer than 0.17 nm in the template are bonded
+ real acc1 = (real)0, acc2 = (real)0;
+ int np1 = 0, np2 = 0;
+ real g1x[30], g1y[30], g1z[30], g2x[30], g2y[30], g2z[30];
  for (int k = 0; k < 30; k++) {
-  float dx = px[k] - tx1[k], dy = py[k] - ty1[k], dz = pz[k] - tz1[k];
-  msd1 += dx*dx + dy*dy + dz*dz;
+  g1x[k] = g1y[k] = g1z[k] = (real)0;
+  g2x[k] = g2y[k] = g2z[k] = (real)0;
  }
- msd1 *= (1.0f/30.0f);
-
- // MSD vs template 2 (parabeta only)
- float msd2 = msd1 + 1.0f;  // default: template1 wins
+ for (int a = 0; a < 29; a++) {
+  for (int b = a + 1; b < 30; b++) {
+   real ux = (real)(tx1[b] - tx1[a]), uy = (real)(ty1[b] - ty1[a]), uz = (real)(tz1[b] - tz1[a]);
+   real ref1sq = ux*ux + uy*uy + uz*uz;
+   bool use1 = (ref1sq > BOND2);
+   real ref2sq = (real)0;
+   bool use2 = false;
+   if (subtype == 2) {
+    real vx = (real)(tx2[b] - tx2[a]), vy = (real)(ty2[b] - ty2[a]), vz = (real)(tz2[b] - tz2[a]);
+    ref2sq = vx*vx + vy*vy + vz*vz;
+    use2 = (ref2sq > BOND2);
+   }
+   if (!use1 && !use2) continue;
+   real3 dr = make_real3(px[b] - px[a], py[b] - py[a], pz[b] - pz[a]);
+   if (periodic) dr = deltaPBC(dr, invBoxSize, boxVecX, boxVecY, boxVecZ);
+   real d = sqrt(dr.x*dr.x + dr.y*dr.y + dr.z*dr.z);
+   real invD = (d > (real)1e-12) ? ((real)1 / d) : (real)0;
+   if (use1) {
+    real diff = d - sqrt(ref1sq);
+    acc1 += diff*diff; np1++;
+    real c = diff * invD;
+    g1x[b] += c*dr.x; g1y[b] += c*dr.y; g1z[b] += c*dr.z;
+    g1x[a] -= c*dr.x; g1y[a] -= c*dr.y; g1z[a] -= c*dr.z;
+   }
+   if (use2) {
+    real diff = d - sqrt(ref2sq);
+    acc2 += diff*diff; np2++;
+    real c = diff * invD;
+    g2x[b] += c*dr.x; g2y[b] += c*dr.y; g2z[b] += c*dr.z;
+    g2x[a] -= c*dr.x; g2y[a] -= c*dr.y; g2z[a] -= c*dr.z;
+   }
+  }
+ }
+ real r = sqrt(acc1 / (real)np1);
+ int np = np1;
+ int useT2 = 0;
  if (subtype == 2) {
-  msd2 = 0.0f;
-  for (int k = 0; k < 30; k++) {
-  float dx = px[k] - tx2[k], dy = py[k] - ty2[k], dz = pz[k] - tz2[k];
-  msd2 += dx*dx + dy*dy + dz*dz;
-  }
-  msd2 *= (1.0f/30.0f);
+  real r2 = sqrt(acc2 / (real)np2);
+  if (r2 < r) { r = r2; np = np2; useT2 = 1; }
  }
 
- int useT2 = (msd2 < msd1) ? 1 : 0;
- float msd = useT2 ? msd2 : msd1;
- real rmsd = sqrt((real)msd);
+ // s(r/r0) and ds/dr_k = (ds/dx)/r0 · g_k/(P·r); the factor vanishes with r.
+ real sw, dsdx;
+ gluedRationalSwitch(r / r0, rn, rm, &sw, &dsdx);
+ real fac = (r > (real)1e-12) ? dsdx / (r0 * (real)np * r) : (real)0;
+ windowVals[gw] = (double)sw;
 
- // Rational switching function: s = (1-x^6)/(1-x^12), x = rmsd/r0
- double sw = 0.0;
- float jacFactor = 0.0f;
- if (rmsd < (real)1e-6) {
-  sw = 1.0;
- } else {
-  real x = rmsd / (real)r0;
-  if (x < (real)0.9999) {
-  real x2 = x*x, x6 = x2*x2*x2, x12 = x6*x6;
-  real num = (real)1.0 - x6, den = (real)1.0 - x12;
-  sw = (double)(num / den);
-  real x5 = x2*x2*x;
-  real dsdx = (real)-6.0 * x5 * num * num / (den * den);
-  jacFactor = (float)(dsdx / ((real)r0 * (real)30.0 * rmsd));
-  }
- }
-
- cvVal += sw;
-
- // Write 30 Jacobian entries for this window
- int jacBase = firstJacEntry + (wBase + w) * 30;
+ int jacBase = firstJacEntry + gw * 30;
  for (int k = 0; k < 30; k++) {
-  float dkx = px[k] - (useT2 ? tx2[k] : tx1[k]);
-  float dky = py[k] - (useT2 ? ty2[k] : ty1[k]);
-  float dkz = pz[k] - (useT2 ? tz2[k] : tz1[k]);
   jacobianAtomIdx[jacBase + k] = ssAtoms[wStart + k];
-  jacobianGradsX [jacBase + k] = jacFactor * dkx;
-  jacobianGradsY [jacBase + k] = jacFactor * dky;
-  jacobianGradsZ [jacBase + k] = jacFactor * dkz;
+  jacobianGradsX [jacBase + k] = (float)(fac * (useT2 ? g2x[k] : g1x[k]));
+  jacobianGradsY [jacBase + k] = (float)(fac * (useT2 ? g2y[k] : g1y[k]));
+  jacobianGradsZ [jacBase + k] = (float)(fac * (useT2 ? g2z[k] : g1z[k]));
   jacobianCvIdx  [jacBase + k] = cvIdx;
  }
  }
+}
 
- cvValues[cvIdx] = cvVal;
+// CV value = sum of the window values (one thread per secondary-structure CV).
+KERNEL void cvSecondaryStructureSum(
+ GLOBAL const double* RESTRICT windowVals,
+ GLOBAL const int* RESTRICT windowOffsets,
+ int numSsCVs,
+ int firstCVIndex,
+ GLOBAL double* RESTRICT cvValues,
+ int spare
+) {
+ for (int cvI = GLOBAL_ID; cvI < numSsCVs; cvI += GLOBAL_SIZE) {
+ double total = 0.0;
+ for (int gw = windowOffsets[cvI]; gw < windowOffsets[cvI + 1]; gw++)
+  total += windowVals[gw];
+ cvValues[firstCVIndex + cvI] = total;
+ }
+}
+)";
+
+// ---------------------------------------------------------------------------
+// Unwrapped positions for the atoms referenced by CVs.
+//
+// OpenMM stores positions wrapped molecule-by-molecule into the periodic box
+// and keeps the applied shift as integer cell offsets; the unwrapped coordinate
+// is  r = posq - ox·a - oy·b - oz·c  (the convention of Context.getState()).
+// One thread per referenced atom writes r into unwrapped[atomIdx] (same layout
+// as posq, so the CV kernels can read either array).
+// ---------------------------------------------------------------------------
+extern const string kUnwrapKernelSrc = R"(
+KERNEL void gluedUnwrapPositions(
+ GLOBAL const real4* RESTRICT posq,
+ GLOBAL const int* RESTRICT atomIdx,
+ GLOBAL const int* RESTRICT cellOffsets,
+ GLOBAL real4* RESTRICT unwrapped,
+ int numEntries,
+ real4 boxSize,
+ real4 invBoxSize,
+ real4 boxVecX,
+ real4 boxVecY,
+ real4 boxVecZ,
+ int spare
+) {
+ for (int k = GLOBAL_ID; k < numEntries; k += GLOBAL_SIZE) {
+ int a = atomIdx[k];
+ real4 p = posq[a];
+ real ox = (real)cellOffsets[4*k], oy = (real)cellOffsets[4*k+1], oz = (real)cellOffsets[4*k+2];
+ p.x -= ox*boxVecX.x + oy*boxVecY.x + oz*boxVecZ.x;
+ p.y -= ox*boxVecX.y + oy*boxVecY.y + oz*boxVecZ.y;
+ p.z -= ox*boxVecX.z + oy*boxVecY.z + oz*boxVecZ.z;
+ unwrapped[a] = p;
  }
 }
 )";
@@ -2511,35 +2708,63 @@ KERNEL void energyCopyForces(GLOBAL const mm_long* RESTRICT innerForces,
 )";
 
 // ---------------------------------------------------------------------------
+// Helpers for bias kernels.
+//
+// finiteValue: false for NaN and infinities. A CV that is not finite (coordinates blown up)
+// must neither index a grid nor enter a running average; the energy is reported as NaN
+// instead, which OpenMM and its reporters turn into an error.
+//
+// cvDifference: differences of periodic CVs.
+// Torsion angles and puckering phases live on a circle of length 2*pi, so the distance
+// between a value and a reference is the shortest way around. cvPeriodic holds one flag
+// per CV value (filled in setupBiases from the CV types). Every bias that depends on a
+// difference between CV values uses cvDifference; without it, a wall or a restraint
+// would change its force abruptly when the angle passes the +/-pi seam.
+// ---------------------------------------------------------------------------
+extern const string kCVHelperSrc = R"(
+DEVICE inline bool finiteValue(double x) {
+ return fabs(x) <= 1e300;
+}
+
+DEVICE inline double notANumber() {
+ return sqrt(-1.0);
+}
+
+DEVICE inline double cvDifference(double delta, int periodic) {
+ const double TWO_PI = 6.283185307179586477;
+ return periodic ? delta - TWO_PI * floor(delta / TWO_PI + 0.5) : delta;
+}
+)";
+
+// ---------------------------------------------------------------------------
 // Harmonic restraint bias kernel (single thread).
 //
 // V = Σ_d k_d/2 * (s_d − s0_d)²
 // dV/ds_d = k_d * (s_d − s0_d) accumulated into cvBiasGradients.
 //
-// params layout: [k_0, s0_0, k_1, s0_1, ...] (2 floats per CV)
+// params layout: [k_0, s0_0, k_1, s0_1, ...] (2 doubles per CV)
+// The difference is taken around the circle for periodic CV types, and for every CV of
+// the bias when the bias was created with its periodic flag.
 // ---------------------------------------------------------------------------
-extern const string kHarmonicKernelSrc = R"(
+extern const string kHarmonicKernelSrc = kCVHelperSrc + R"(
 KERNEL void harmonicEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
- GLOBAL const float* RESTRICT params,
+ GLOBAL const double* RESTRICT params,
  int numCVsBias,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
  int biasIdx,
- int periodic
+ int periodic,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
- const double TWO_PI = 6.283185307179586;
  double V = 0.0;
  for (int d = 0; d < numCVsBias; d++) {
  double s = cvValues[cvIdxList[d]];
- double k = (double)params[2*d];
- double s0 = (double)params[2*d + 1];
- double ds = s - s0;
- // Periodic CV (e.g. a dihedral at the +/-pi seam): fold the difference into the
- // nearest image so the restraint pulls the short way around. (C9 / H-Periodic)
- if (periodic != 0) ds -= TWO_PI * round(ds / TWO_PI);
+ double k = params[2*d];
+ double s0 = params[2*d + 1];
+ double ds = cvDifference(s - s0, periodic || cvPeriodic[cvIdxList[d]]);
  V += 0.5 * k * ds * ds;
  cvBiasGradients[cvIdxList[d]] += k * ds;
  }
@@ -2552,13 +2777,15 @@ KERNEL void harmonicEvalBias(
 //
 // V = sum_d k_d * cv_d
 // dV/dcv_d = k_d (accumulated into cvBiasGradients)
-// params layout: [k_0, k_1, ...] (1 float per CV dim)
+// params layout: [k_0, k_1, ...] (1 double per CV dim)
+// The bias is linear in the CV value itself, also for a torsion angle, where the energy
+// jumps by 2*pi*k at the seam. Bias sin/cos of the angle (expression CV) instead.
 // ---------------------------------------------------------------------------
 extern const string kLinearKernelSrc = R"(
 KERNEL void linearEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
- GLOBAL const float* RESTRICT params, // [k_0, k_1, ...]
+ GLOBAL const double* RESTRICT params, // [k_0, k_1, ...]
  int numCVsBias,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
@@ -2568,7 +2795,7 @@ KERNEL void linearEvalBias(
  double V = 0.0;
  for (int d = 0; d < numCVsBias; d++) {
  double s = cvValues[cvIdxList[d]];
- double k = (double)params[d];
+ double k = params[d];
  V += k * s;
  cvBiasGradients[cvIdxList[d]] += k;
  }
@@ -2585,29 +2812,33 @@ KERNEL void linearEvalBias(
 // dV/ds = kappa * delta^(n-1) * (n + eps*delta) * exp(eps*delta) * sign
 // where sign = +1 for upper, -1 for lower
 //
-// params layout per dim: [at, kappa, eps, n] (4 floats)
+// params layout per dim: [at, kappa, eps, n] (4 doubles)
+//
+// On a periodic CV, delta is the difference around the circle: an upper wall acts on the
+// half circle (at, at+pi) and leaves (at-pi, at) free, whatever branch the angle is on.
 // ---------------------------------------------------------------------------
-extern const string kWallKernelSrc = R"(
+extern const string kWallKernelSrc = kCVHelperSrc + R"(
 KERNEL void wallEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
- GLOBAL const float* RESTRICT params, // [at,kappa,eps,n] per dim
+ GLOBAL const double* RESTRICT params, // [at,kappa,eps,n] per dim
  int numCVsBias,
  int wallType,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
- int biasIdx
+ int biasIdx,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  double V = 0.0;
  for (int d = 0; d < numCVsBias; d++) {
  double s = cvValues[cvIdxList[d]];
- double at = (double)params[4*d];
- double kappa = (double)params[4*d + 1];
- double eps = (double)params[4*d + 2];
- double n = (double)params[4*d + 3];
+ double at = params[4*d];
+ double kappa = params[4*d + 1];
+ double eps = params[4*d + 2];
+ double n = params[4*d + 3];
 
- double delta = (wallType == 0) ? (s - at) : (at - s);
+ double delta = cvDifference((wallType == 0) ? (s - at) : (at - s), cvPeriodic[cvIdxList[d]]);
  if (delta <= 0.0) continue;
 
  // n is typically integer; handle common cases fast to avoid pow()
@@ -2642,14 +2873,10 @@ KERNEL void wallEvalBias(
 //   invGF    = (γ-1)/γ  = bias_prefactor
 //   sum_uprob = Σ_{j,k} h_k*(G_jk - ε)   (maintained by gatherDepositKernel)
 // ---------------------------------------------------------------------------
-extern const string kOPESKernelSrc = kAtomicAddShim + R"(
+extern const string kOPESKernelSrc = kAtomicAddShim + kCVHelperSrc + R"(
 #define MAX_OPES_CVS 16
 DEVICE double opesDelta(double delta, int d) {
- if ((OPES_PERIODIC_MASK >> d) & 1) {
-  const double period = 6.2831853071795864769;
-  delta -= floor(delta/period + 0.5)*period;
- }
- return delta;
+ return cvDifference(delta, (OPES_PERIODIC_MASK >> d) & 1);
 }
 // ---------------------------------------------------------------------------
 // opesEvalBias — OPES bias potential (Invernizzi & Parrinello 2020)
@@ -2682,8 +2909,13 @@ KERNEL void opesEvalBias(
  }
 
  double sVals[MAX_OPES_CVS];
- for (int d = 0; d < numCVsBias; d++)
+ for (int d = 0; d < numCVsBias; d++) {
   sVals[d] = cvValues[cvIdxList[d]];
+  if (!finiteValue(sVals[d])) {
+   biasEnergies[biasIdx] = notANumber();
+   return;
+  }
+ }
 
  // Cutoff-corrected KDE: each kernel contributes max(G_k - kfloor, 0) with
  // kfloor = exp(-cutoff2/2), so it goes smoothly to 0 at the cutoff and is never
@@ -2737,24 +2969,6 @@ KERNEL void opesEvalBias(
  }
 }
 
-// Running weight accumulation for neff = (1+sum_w)^2 / (1+sum_w2).
-// weight = exp(V/kT); sumWArr[0] = Σ w_i, sumWArr[1] = Σ w_i^2  (linear, not log).
-// NOTE: this kernel is superseded by inline logic in opesGatherDeposit;
-// kept as fallback/reference but not called from updateState().
-KERNEL void opesUpdateNeff(
- GLOBAL const double* RESTRICT biasEnergies,
- int biasEnergyIdx,
- double invKT,
- GLOBAL double* RESTRICT sumWArr, // double[2]: {sum_w, sum_w2} (linear)
- GLOBAL int* RESTRICT stepCountArr
-) {
- if (GLOBAL_ID != 0) return;
- double w = exp(biasEnergies[biasEnergyIdx] * invKT);
- sumWArr[0] += w;
- sumWArr[1] += w * w;
- stepCountArr[0]++;
-}
-
 // Deposit one OPES kernel and update sum_uprob — fully GPU-resident.
 // Algorithm: Invernizzi & Parrinello (2020) J. Phys. Chem. Lett. 11:2731.
 //
@@ -2769,7 +2983,7 @@ KERNEL void opesGatherDeposit(
  GLOBAL const int* RESTRICT cvIdxList,            // 1
  GLOBAL double* RESTRICT runningMean,             // 2
  GLOBAL double* RESTRICT runningM2,              // 3
- GLOBAL int* RESTRICT nSamples,                  // 4
+ GLOBAL double* RESTRICT nSamples,               // 4  (counters are doubles: exact to 2^53)
  GLOBAL double* RESTRICT sigma0,           // 5
  double sigmaMin,                                // 6
  GLOBAL double* RESTRICT kCenters,              // 7  (double: bias-storage precision, M-OPESfloat)
@@ -2786,7 +3000,7 @@ KERNEL void opesGatherDeposit(
  GLOBAL double* RESTRICT sumWeightsGPU,        // 18: Σ h_raw (KDNorm, uncorrected)
  double cutoff2,                                // 19: 2·γ/invGF = 2·γ²/(γ-1)
  GLOBAL double* RESTRICT sumWArr,              // 20: {sum_w, sum_w2} (LINEAR)
- GLOBAL int* RESTRICT stepCountArr,            // 21: deposit count (for diagnostics)
+ GLOBAL double* RESTRICT stepCountArr,         // 21: deposit count, starting at 1
  GLOBAL int* RESTRICT numAllocatedGPU,         // 22: slot-claim counter; set to -1 when full
  int maxKernels,                                // 23: buffer capacity limit
  double gammaArg,                               // 24: γ (for adaptive-σ factor in EXPLORE/METAD)
@@ -2794,15 +3008,19 @@ KERNEL void opesGatherDeposit(
 ) {
  if (GLOBAL_ID != 0) return;
  if (adaptiveSigmaStride > 0 && nSamples[0] < adaptiveSigmaStride) return;
- int nBefore = numKernelsGPU[0];
- // METAD and EXPLORE both increment nSamples in non-adaptive mode; uniform doesn't.
- if (variant != 1 && adaptiveSigmaStride == 0) nSamples[0]++;
- int n = nSamples[0];
 
  // Compute new kernel center from current CV values.
  double c_new[MAX_OPES_CVS];
- for (int d = 0; d < D; d++)
+ for (int d = 0; d < D; d++) {
   c_new[d] = cvValues[cvIdxList[d]];
+  if (!finiteValue(c_new[d])) return;
+ }
+ if (!finiteValue(biasEnergies[biasEnergyIdx])) return;
+
+ int nBefore = numKernelsGPU[0];
+ // METAD and EXPLORE both increment nSamples in non-adaptive mode; uniform doesn't.
+ if (variant != 1 && adaptiveSigmaStride == 0) nSamples[0] += 1.0;
+ double n = nSamples[0];
 
  // Variant-dependent kernel height.
  //   variant=0 (METAD):   h_raw = exp(V/kT)  — reweighted KDE of P(s).
@@ -2823,7 +3041,7 @@ KERNEL void opesGatherDeposit(
  double reweight = exp(V_kT);
  sumWArr[0] += reweight;
  sumWArr[1] += reweight * reweight;
- stepCountArr[0]++;
+ stepCountArr[0] += 1.0;
 
  // neff = (1+sum_w)^2/(1+sum_w2) — 1+ terms give neff≈1
  // for very small early weights (exp(-gamma)), keeping all early deposits equal.
@@ -2832,9 +3050,13 @@ KERNEL void opesGatherDeposit(
  double neff_deposit = (1.0 + sw) * (1.0 + sw) / (1.0 + sw2);
 
  // Size for Silverman rescaling: neff for METAD/uniform, counter for EXPLORE.
- double size_for_silv = (variant == 2) ? (double) stepCountArr[0] : neff_deposit;
+ double size_for_silv = (variant == 2) ? stepCountArr[0] : neff_deposit;
 
  // Compute new kernel sigma.
+ // In adaptive mode sigma0 is a sentinel (<= 0) until this simulation has deposited its
+ // first kernel. The deposit counter cannot serve as the test: walkers that share a bias
+ // also share the counter, while the running variance belongs to each walker.
+ bool firstAdaptive = adaptiveSigmaStride > 0 && !(sigma0[0] > 0.0);
  double sig_new[MAX_OPES_CVS];
  for (int d = 0; d < D; d++) {
   double sig;
@@ -2843,19 +3065,18 @@ KERNEL void opesGatherDeposit(
    sig = sigma0[d];
   } else {
    // Follows PLUMED OPESmetad::update. In adaptive mode the running variance
-   // is measured during the unbiased warm-up; at the first deposit
-   // (counter == 2, PLUMED's counter_ starts at 1) it is scaled once by gamma
-   // to the broader well-tempered distribution and the baseline sigma0 used
+   // is measured during the unbiased warm-up; at the first deposit it is scaled
+   // once by gamma to the broader well-tempered distribution and the baseline sigma0 used
    // by the height correction below is fixed from it. METAD then divides the
    // variance by gamma; EXPLORE (factor 1) does not.
    double sigmaFloor = max(sigmaMin, 1e-6);
    if (adaptiveSigmaStride > 0) {
     double factor = (variant == 2) ? 1.0 : gammaArg;
-    if (stepCountArr[0] == 2) {
+    if (firstAdaptive) {
      runningM2[d] *= gammaArg;
-     sigma0[d] = max(sqrt(max(0.0, runningM2[d] / (double)n / factor)), sigmaFloor);
+     sigma0[d] = max(sqrt(max(0.0, runningM2[d] / n / factor)), sigmaFloor);
     }
-    sig = sqrt(max(0.0, runningM2[d] / (double)n / factor));
+    sig = sqrt(max(0.0, runningM2[d] / n / factor));
    } else {
     sig = sigma0[d];
    }
@@ -2940,7 +3161,7 @@ KERNEL void opesGatherDeposit(
    numAllocatedGPU[0] = -1;
    sumWArr[0] -= reweight;
    sumWArr[1] -= reweight * reweight;
-   stepCountArr[0]--;
+   stepCountArr[0] -= 1.0;
    return;
   }
  }
@@ -3015,25 +3236,26 @@ KERNEL void opesGatherDeposit(
 }
 
 // Every-step Welford accumulator for fully-adaptive sigma mode.
-// Called from execute() (once per step, before bias eval) whenever
-// adaptiveSigmaStride > 0.  The deposit kernel reads the accumulated
+// Called from updateState() (once per step) whenever adaptiveSigmaStride > 0.  The deposit kernel reads the accumulated
 // variance instead of computing it at deposition time.
 KERNEL void opesAccumulateWelford(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
  GLOBAL double* RESTRICT runningMean,
  GLOBAL double* RESTRICT runningM2,
- GLOBAL int* RESTRICT nSamples,
+ GLOBAL double* RESTRICT nSamples,
  int D,
  int adaptiveStride
 ) {
  if (GLOBAL_ID != 0) return;
- nSamples[0]++;
- int n = nSamples[0];
+ for (int d = 0; d < D; d++)
+ if (!finiteValue(cvValues[cvIdxList[d]])) return;
+ nSamples[0] += 1.0;
+ double n = min(nSamples[0], (double)adaptiveStride);
  for (int d = 0; d < D; d++) {
  double cv = cvValues[cvIdxList[d]];
  double delta = opesDelta(cv - runningMean[d], d);
- runningMean[d] += delta / min(n, adaptiveStride);
+ runningMean[d] += delta / n;
  double delta2 = opesDelta(cv - runningMean[d], d);
  runningM2[d] += delta * delta2;
  }
@@ -3058,7 +3280,7 @@ KERNEL void opesAccumulateWelford(
 // passes.  Cache it to eliminate the repeated cvValues/logWeights reads.
 #define MAX_OPES_EXP_STATES 256
 
-extern const string kOPESExpandedKernelSrc = R"(
+extern const string kOPESExpandedKernelSrc = kCVHelperSrc + R"(
 #define MAX_OPES_EXP_STATES 256
 KERNEL void opesExpandedEvalBias(
  GLOBAL const double* RESTRICT cvValues,
@@ -3109,7 +3331,7 @@ KERNEL void opesExpandedUpdateLogZ(
  GLOBAL const int* RESTRICT cvIdxList,
  GLOBAL const double* RESTRICT logWeights,
  GLOBAL double* RESTRICT logZGPU,
- GLOBAL int* RESTRICT numUpdatesGPU,
+ GLOBAL double* RESTRICT numUpdatesGPU,
  int numStates,
  double invKT
 ) {
@@ -3125,16 +3347,17 @@ KERNEL void opesExpandedUpdateLogZ(
  sumExp += exp(lw - logMax);
  }
  double logQ = logMax + log(sumExp);
- int n = numUpdatesGPU[0];
- if (n == 0) {
+ if (!finiteValue(logQ)) return;
+ double n = numUpdatesGPU[0];
+ if (n < 0.5) {
  logZGPU[0] = logQ;
  } else {
- double A = logZGPU[0] + log((double)n);
+ double A = logZGPU[0] + log(n);
  double B = logQ;
  double mx = (A > B) ? A : B;
- logZGPU[0] = mx + log(exp(A - mx) + exp(B - mx)) - log((double)(n + 1));
+ logZGPU[0] = mx + log(exp(A - mx) + exp(B - mx)) - log(n + 1.0);
  }
- numUpdatesGPU[0] = n + 1;
+ numUpdatesGPU[0] = n + 1.0;
 }
 )";
 
@@ -3149,12 +3372,33 @@ KERNEL void opesExpandedUpdateLogZ(
 //   V      = -kT0·(diffMax + log( Σ_l exp(diff_l - diffMax) / N ))
 //   dV/dU  =  kT0·Σ_l p_l·(β_l-β0),  p_l = softmax(diff)_l
 // ΔF_l, rct (the c(t) reweighting offset) and the update counter live on the GPU
-// and are advanced by multithermalUpdateDeltaF every PACE steps using the PREVIOUS
-// step's U and V (biasEnergies[biasIdx]) — a one-step lag identical to the
-// OPES_EXPANDED logZ update. All state is double. The recursion is the stabilized
+// and are advanced by multithermalUpdateDeltaF every PACE steps from the U and V
+// (biasEnergies[biasIdx]) that updateState() has just re-evaluated at the current
+// coordinates. All state is double. The recursion is the stabilized
 // log-mean-exp free-energy update (increment = kT0·log(1+exp((V-rct)/kT0 - log(c-1)))).
+//
+// With a pressure p (constant-pressure simulations) U is replaced by the enthalpy
+// H = U + p·V, so that state l is the NPT ensemble at (β_l, p). The product p·V does not
+// depend on the coordinates, so dV_bias/dU is unchanged; a Monte Carlo barostat sees the
+// volume dependence through the bias energy.
+//
+// Initialisation (counter == 0 means "not initialised yet"): the ΔF_l cannot
+// start at zero, because diff_l = -(β_l-β0)·U is then of order |U|/kT (thousands
+// for any condensed-phase system) and a single ladder state carries all the
+// weight, so the bias degenerates to a constant and nothing is enhanced. They are set to
+// ΔF_l = kT0·(β_l-β0)·<U>, which makes diff_l = -(β_l-β0)·(U-<U>) of order one, from the
+// mean energy of an unbiased observation window. Until then the bias is zero.
+//
+// The mean must describe the equilibrated system: starting from a lattice or a minimised
+// structure the energy rises by many times its thermal fluctuation, and a ladder centred
+// on the first value would hold the system there. The window is therefore divided into
+// four blocks, and it is extended block by block until the means of the last two agree
+// within two standard deviations of U; <U> is the mean over those two blocks. Windows of
+// fewer than eight observations are averaged without this test.
+//   obs = {samples in block, block sum of U-ref, block sum of (U-ref)², completed blocks,
+//          mean of the previous block, ref}
 // ---------------------------------------------------------------------------
-extern const string kMultithermalKernelSrc = R"(
+extern const string kMultithermalKernelSrc = kCVHelperSrc + R"(
 KERNEL void multithermalEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  int energyCvIdx,
@@ -3164,10 +3408,16 @@ KERNEL void multithermalEvalBias(
  double kT0,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
- int biasIdx
+ int biasIdx,
+ GLOBAL const double* RESTRICT counterGPU,
+ double pV
 ) {
  if (GLOBAL_ID != 0) return;
- double U = cvValues[energyCvIdx];
+ if (counterGPU[0] < 0.5) {        // ΔF not initialised yet: no bias, no force
+ biasEnergies[biasIdx] = 0.0;
+ return;
+ }
+ double U = cvValues[energyCvIdx] + pV;
  double diffMax = -1e300;
  for (int l = 0; l < numStates; l++) {
  double d = -betaMinusBeta0[l] * U + deltaF[l] / kT0;
@@ -3194,10 +3444,41 @@ KERNEL void multithermalUpdateDeltaF(
  GLOBAL const double* RESTRICT biasEnergies,
  int biasIdx,
  int numStates,
- double kT0
+ double kT0,
+ int initOnly,
+ double pV,
+ int observationSteps,
+ GLOBAL double* RESTRICT obs
 ) {
  if (GLOBAL_ID != 0) return;
- double U = cvValues[energyCvIdx];
+ double U = cvValues[energyCvIdx] + pV;
+ if (!finiteValue(U)) return;
+ if (counterGPU[0] < 0.5) {
+ bool blocks = observationSteps >= 8;
+ int blockSize = blocks ? (observationSteps + 3) / 4 : observationSteps;
+ if (obs[0] < 0.5) obs[5] = U;      // reference for the sums, against cancellation
+ obs[0] += 1.0;
+ obs[1] += U - obs[5];
+ obs[2] += (U - obs[5]) * (U - obs[5]);
+ if (obs[0] < blockSize - 0.5) return;
+ double shift = obs[1] / obs[0];
+ double mean = obs[5] + shift;
+ double variance = max(0.0, obs[2] / obs[0] - shift * shift);
+ double previous = obs[4];
+ obs[0] = obs[1] = obs[2] = 0.0;
+ obs[3] += 1.0;
+ obs[4] = mean;
+ if (blocks) {
+ if (obs[3] < 3.5 || fabs(mean - previous) > 2.0 * sqrt(variance)) return;
+ mean = 0.5 * (mean + previous);
+ }
+ for (int l = 0; l < numStates; l++)
+ deltaF[l] = kT0 * betaMinusBeta0[l] * mean;
+ rctGPU[0] = 0.0;
+ counterGPU[0] = 1.0;
+ return;
+ }
+ if (initOnly) return;
  double V = biasEnergies[biasIdx];
  double rct = rctGPU[0];
  counterGPU[0] += 1.0;
@@ -3225,9 +3506,11 @@ KERNEL void multithermalUpdateDeltaF(
 // schedule[i*stride+2+2*d] = at_{i,d}(double)
 //
 // Finds the interpolation segment containing currentStep and evaluates
-// V = Σ_d 0.5*k_d*(cv_d - at_d)^2 with linearly interpolated k and at.
+// V = Σ_d 0.5*k_d*(cv_d - at_d)^2 with linearly interpolated k and at. For a periodic
+// CV the difference is taken around the circle, while the target moves linearly from one
+// scheduled value to the next: a schedule from 3.0 to 3.5 crosses the seam at pi.
 // ---------------------------------------------------------------------------
-extern const string kMovingRestraintKernelSrc = R"(
+extern const string kMovingRestraintKernelSrc = kCVHelperSrc + R"(
 KERNEL void movingRestraintEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
@@ -3236,7 +3519,8 @@ KERNEL void movingRestraintEvalBias(
  double currentStep,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
- int biasIdx
+ int biasIdx,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  int stride = 1 + 2*D;
@@ -3271,7 +3555,7 @@ KERNEL void movingRestraintEvalBias(
  at = at0 + alpha * (at1 - at0);
  }
  double cv = cvValues[cvIdxList[d]];
- double ds = cv - at;
+ double ds = cvDifference(cv - at, cvPeriodic[cvIdxList[d]]);
  V += 0.5 * k * ds * ds;
  cvBiasGradients[cvIdxList[d]] += k * ds;
  }
@@ -3283,7 +3567,8 @@ KERNEL void movingRestraintEvalBias(
 // ABMD ratchet bias kernel (single thread).
 //
 // Ratchet-and-pawl bias — Marchi & Ballone, J. Chem. Phys. 110:3697 (1999):
-//   rho   = (cv - TO)^2          (squared distance from target)
+//   rho   = (cv - TO)^2          (squared distance from target, around the circle for
+//                                 periodic CVs)
 //   rhoMin = running minimum of rho over the simulation
 //   V = 0.5 * kappa * (rho - rhoMin)^2   when rho > rhoMin
 //   V = 0                                  when rho <= rhoMin
@@ -3291,32 +3576,33 @@ KERNEL void movingRestraintEvalBias(
 // rhoMin is initialized to -1 (sentinel: first call always updates).
 // rhoMin is updated inside evalBias (once per execute() call) — deposition-free.
 // ---------------------------------------------------------------------------
-extern const string kABMDKernelSrc = R"(
+extern const string kABMDKernelSrc = kCVHelperSrc + R"(
 KERNEL void abmdEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
  GLOBAL const double* RESTRICT toValues,
  GLOBAL double* RESTRICT rhoMin,
- GLOBAL const float* RESTRICT kappa,
+ GLOBAL const double* RESTRICT kappa,
  int D,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
  int biasIdx,
- int commitHistory
+ int commitHistory,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  double V = 0.0;
  for (int d = 0; d < D; d++) {
  double cv = cvValues[cvIdxList[d]];
  double to = toValues[d];
- double cvDist = cv - to;
+ double cvDist = cvDifference(cv - to, cvPeriodic[cvIdxList[d]]);
  double rho = cvDist * cvDist;
  double rhoM = rhoMin[d];
  if (rhoM < 0.0 || rho < rhoM) {
  if (commitHistory) rhoMin[d] = rho;
  } else {
  double diff = rho - rhoM;
- double k = (double)kappa[d];
+ double k = kappa[d];
  V += 0.5 * k * diff * diff;
  // dV/d(cv) = 2*k*(rho-rhoMin)*(cv-TO) — stored as gradient; scatter negates it
  cvBiasGradients[cvIdxList[d]] += 2.0 * k * diff * cvDist;
@@ -3330,11 +3616,20 @@ KERNEL void abmdEvalBias(
 // Extended Lagrangian (AFED) bias kernels (single thread each).
 //
 // extLagInitS: one-shot initialisation — copies cvValues into sArr at step 0.
-// extLagVerlet: velocity Verlet for the auxiliary coordinate s.
+// extLagLeapfrog: one leapfrog step for the auxiliary coordinate s.
 // Coupling potential V = Σ_i κ_i/2*(cv_i - s_i)²
 // extLagEvalBias: evaluates V and dV/d(cv_i) using the current sArr (GPU).
+//
+// Time stepping. updateState() runs once per MD step, after the atoms have reached x_n and
+// before the forces on them are computed. With p stored at half steps, the update
+//   s_n       = s_{n-1}   + p_{n-1/2} dt/M
+//   p_{n+1/2} = p_{n-1/2} + κ (cv(x_n) - s_n) dt
+// is the leapfrog scheme OpenMM's integrators apply to the atoms: both sides of the
+// coupling are evaluated at the same (x_n, s_n), so the extended system conserves its
+// energy like any other degree of freedom. (Kicking s with half of its force at the old
+// and half at the new position pumps energy into the oscillation of s around the CV.)
 // ---------------------------------------------------------------------------
-extern const string kExtLagKernelSrc = R"(
+extern const string kExtLagKernelSrc = kCVHelperSrc + R"(
 KERNEL void extLagInitS(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
@@ -3346,7 +3641,7 @@ KERNEL void extLagInitS(
  sArr[i] = cvValues[cvIdxList[i]];
 }
 
-KERNEL void extLagVerlet(
+KERNEL void extLagLeapfrog(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
  GLOBAL const double* RESTRICT kappaArr,
@@ -3354,16 +3649,15 @@ KERNEL void extLagVerlet(
  GLOBAL double* RESTRICT sArr,
  GLOBAL double* RESTRICT pArr,
  double dt,
- int D
+ int D,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  for (int i = 0; i < D; i++) {
- double cv = cvValues[cvIdxList[i]];
- double F = -kappaArr[i] * (sArr[i] - cv);
- pArr[i] += F * (0.5 * dt);
- sArr[i] += pArr[i] * dt / massSArr[i];
- double F2 = -kappaArr[i] * (sArr[i] - cv);
- pArr[i] += F2 * (0.5 * dt);
+ int periodic = cvPeriodic[cvIdxList[i]];
+ if (!finiteValue(cvValues[cvIdxList[i]])) continue;
+ sArr[i] = cvDifference(sArr[i] + pArr[i] * dt / massSArr[i], periodic);
+ pArr[i] += kappaArr[i] * cvDifference(cvValues[cvIdxList[i]] - sArr[i], periodic) * dt;
  }
 }
 
@@ -3376,18 +3670,17 @@ KERNEL void extLagEvalBias(
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
  int biasIdx,
- int initialized
+ int initialized,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  if (!initialized) { biasEnergies[biasIdx]=0.0; return; }
  double E = 0.0;
  for (int i = 0; i < D; i++) {
  int ci = cvIdxList[i];
- double cv = cvValues[ci];
- double s = sArr[i];
- double F = kappaArr[i] * (cv - s);
- cvBiasGradients[ci] += F;
- E += 0.5 * kappaArr[i] * (cv - s) * (cv - s);
+ double ds = cvDifference(cvValues[ci] - sArr[i], cvPeriodic[ci]);
+ cvBiasGradients[ci] += kappaArr[i] * ds;
+ E += 0.5 * kappaArr[i] * ds * ds;
  }
  biasEnergies[biasIdx] = E;
 }
@@ -3403,11 +3696,17 @@ KERNEL void extLagEvalBias(
 //       lambda += step * max_range / sqrt(accum)   (lambda = −coupling)
 //   - Bias: V = −Σ lambda_i * cv_i,  force = lambda_i on cv_i
 //
+// For a periodic CV every difference is taken around the circle: the increments of the
+// running mean, mean−target, and the CV in the bias, which becomes
+// V = −Σ lambda_i * (cv_i − target_i). The mean of an angle that crosses the seam is
+// then the circular one. The energy still jumps by 2*pi*lambda opposite the target,
+// where a linear function of an angle has to be discontinuous.
+//
 // edsWVUpdateState: Welford accumulation every step; AdaGrad update + reset
 //   when doUpdate != 0.
 // edsEvalBias: evaluates the linear bias.
 // ---------------------------------------------------------------------------
-extern const string kEdsKernelSrc = R"(
+extern const string kEdsKernelSrc = kCVHelperSrc + R"(
 KERNEL void edsWVUpdateState(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
@@ -3420,16 +3719,19 @@ KERNEL void edsWVUpdateState(
  GLOBAL const double* RESTRICT max_range,
  double kbt,
  int doUpdate,
- int D
+ int D,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  for (int i = 0; i < D; i++) {
  double cv = cvValues[cvIdxList[i]];
+ if (!finiteValue(cv)) continue;
  int n = eds_count[i] + 1;
  eds_count[i] = n;
- double delta = cv - eds_mean[i];
+ int periodic = cvPeriodic[cvIdxList[i]];
+ double delta = cvDifference(cv - eds_mean[i], periodic);
  eds_mean[i] += delta / (double)n;
- eds_ssd[i] += delta * (cv - eds_mean[i]);
+ eds_ssd[i] += delta * delta * ((double)(n - 1) / (double)n);
 
  if (doUpdate) {
   double tgt = target[i];
@@ -3438,7 +3740,7 @@ KERNEL void edsWVUpdateState(
   if (scale < 1e-10) scale = 1.0;
   double Nm1 = (n > 1) ? (double)(n - 1) : 1.0;
   // step = 2*(mean-target)*ssd/(N-1)/kbt/scale
-  double step = 2.0 * (eds_mean[i] - tgt) * eds_ssd[i] / Nm1 / kbt / scale;
+  double step = 2.0 * cvDifference(eds_mean[i] - tgt, periodic) * eds_ssd[i] / Nm1 / kbt / scale;
   // clip step to max_range
   if (step > mr) step = mr;
   else if (step < -mr) step = -mr;
@@ -3463,13 +3765,15 @@ KERNEL void edsEvalBias(
  int D,
  GLOBAL double* RESTRICT cvBiasGradients,
  GLOBAL double* RESTRICT biasEnergies,
- int biasIdx
+ int biasIdx,
+ GLOBAL const double* RESTRICT target,
+ GLOBAL const int* RESTRICT cvPeriodic
 ) {
  if (GLOBAL_ID != 0) return;
  double E = 0.0;
  for (int i = 0; i < D; i++) {
  int ci = cvIdxList[i];
- double cv = cvValues[ci];
+ double cv = cvPeriodic[ci] ? cvDifference(cvValues[ci] - target[i], 1) : cvValues[ci];
  double lam = lambdaArr[i];
  cvBiasGradients[ci] -= lam;
  E -= lam * cv;
@@ -3483,14 +3787,25 @@ KERNEL void edsEvalBias(
 //
 // maxentUpdateLambda: single-thread kernel, runs every PACE steps.
 //   lambda_i += [kappa_i / (1 + t/tau_i)] * (cv_i + xi_i - at_i)
-//   xi_i (GAUSSIAN): -lambda_i * sigma^2
-//   xi_i (LAPLACE):  -lambda_i*sigma^2 / (1 - lambda_i^2*sigma^2/(alpha+1))
-//   convert_lambda(type, lam): EQUAL→lam, INEQUAL_GT→min(lam,0), INEQUAL_LT→max(lam,0)
+//   with l = convertLambda(type, lambda_i):
+//   xi_i (GAUSSIAN): -l * sigma^2
+//   xi_i (LAPLACE):  -l * sigma^2 / (1 - l^2*sigma^2/(alpha+1))
+//   The Laplace correction diverges at |lambda| = sqrt(alpha+1)/sigma, so lambda_i is
+//   limited to sqrt(alpha+1)/sigma - 0.01 after each update.
+//   convertLambda(type, lam): EQUAL→lam, INEQUAL_GT→min(lam,0), INEQUAL_LT→max(lam,0)
 //
 // maxentEvalBias: single-thread kernel, runs every execute().
-//   dV/dcv_i = kT * convert_lambda(type, lambda_i)
+//   dV/dcv_i = kT * convertLambda(type, lambda_i)
 // ---------------------------------------------------------------------------
-extern const string kMaxEntKernelSrc = R"(
+extern const string kMaxEntKernelSrc = kCVHelperSrc + R"(
+// The multiplier that is applied: for an inequality restraint only the sign that pushes
+// towards the allowed side.
+DEVICE inline double convertLambda(int type, double lam) {
+ if (type == 1) return min(lam, 0.0);   // INEQUAL_GT
+ if (type == 2) return max(lam, 0.0);   // INEQUAL_LT
+ return lam;                            // EQUAL
+}
+
 KERNEL void maxentUpdateLambda(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int*    RESTRICT cvIdxList,
@@ -3503,42 +3818,31 @@ KERNEL void maxentUpdateLambda(
  int D,
  int type,
  int errorType,
- int updateCount
+ double updateCount
 ) {
  if (GLOBAL_ID != 0) return;
- double t = (double)updateCount;
+ // LAPLACE: the error model has a pole at |lambda| = pole. lambda is kept inside it after
+ // every update, so the next correction is always finite.
+ double pole = sigma > 0.0 ? sqrt(alpha + 1.0) / sigma : 0.0;
+ double limit = max(pole - 0.01, 0.99 * pole);
  for (int i = 0; i < D; i++) {
-  double cv  = cvValues[cvIdxList[i]];
   double lam = lambdaArr[i];
-  double at  = atArr[i];
-  double kap = kappaArr[i];
-  double tau = tauArr[i];
 
-  // Decaying learning rate
-  double lr = kap / (1.0 + t / tau);
-
-  // Error model correction
+  // Error model correction, from the multiplier that is actually applied: for an
+  // inequality restraint that is zero while the restraint is satisfied.
   double xi = 0.0;
   if (sigma > 0.0) {
-   if (errorType == 0) {
-    // GAUSSIAN
-    xi = -lam * sigma * sigma;
-   } else {
-    // LAPLACE: clamp lambda so denominator stays positive
-    double s2 = sigma * sigma;
-    double ap1 = alpha + 1.0;
-    double denom = 1.0 - lam * lam * s2 / ap1;
-    if (denom < 0.01) denom = 0.01;
-    xi = -lam * s2 / denom;
-    // Hard clamp: keep |lam| < sqrt(alpha+1)/sigma - 0.01
-    double lim = sqrt(ap1) / sigma - 0.01;
-    if (lim < 0.0) lim = 0.0;
-    if (lam >  lim) lam =  lim;
-    if (lam < -lim) lam = -lim;
-   }
+   double applied = convertLambda(type, lam);
+   xi = -applied * sigma * sigma;
+   if (errorType != 0) xi /= 1.0 - applied * applied / (pole * pole);
   }
 
-  lam += lr * (cv + xi - at);
+  // Decaying learning rate
+  double lr = kappaArr[i] / (1.0 + updateCount / tauArr[i]);
+  double step = lr * (cvValues[cvIdxList[i]] + xi - atArr[i]);
+  if (!finiteValue(step)) continue;
+  lam += step;
+  if (sigma > 0.0 && errorType != 0) lam = min(max(lam, -limit), limit);
   lambdaArr[i] = lam;
  }
 }
@@ -3558,16 +3862,9 @@ KERNEL void maxentEvalBias(
  double E = 0.0;
  for (int i = 0; i < D; i++) {
   int ci = cvIdxList[i];
-  double cv  = cvValues[ci];
-  double lam = lambdaArr[i];
-  // convert_lambda
-  double leff;
-  if      (type == 1) leff = (lam < 0.0) ? lam : 0.0;  // INEQUAL_GT
-  else if (type == 2) leff = (lam > 0.0) ? lam : 0.0;  // INEQUAL_LT
-  else                leff = lam;                        // EQUAL
-  double grad = kbt * leff;
-  cvBiasGradients[ci] += grad;   // scatter: F = -(dV/dCV * jac); store dV/dCV = kbt*leff
-  E += grad * cv;                // V = kT * leff * cv
+  double grad = kbt * convertLambda(type, lambdaArr[i]);
+  cvBiasGradients[ci] += grad;
+  E += grad * cvValues[ci];
  }
  biasEnergies[biasIdx] = E;
 }
@@ -3586,7 +3883,7 @@ KERNEL void maxentEvalBias(
 // Grid layout: column-major, strides[0]=1, strides[d]=strides[d-1]*actualPoints[d-1].
 // actualPoints[d] = numBins[d] + (periodic[d] ? 0 : 1).
 // ---------------------------------------------------------------------------
-extern const string kMetaDKernelSrc = kAtomicAddShim + R"(
+extern const string kMetaDKernelSrc = kAtomicAddShim + kCVHelperSrc + R"(
 KERNEL void metaDEvalBias(
  GLOBAL const double* RESTRICT cvValues,
  GLOBAL const int* RESTRICT cvIdxList,
@@ -3602,6 +3899,11 @@ KERNEL void metaDEvalBias(
  int biasIdx
 ) {
  if (GLOBAL_ID != 0) return;
+ for (int d = 0; d < D; d++)
+ if (!finiteValue(cvValues[cvIdxList[d]])) {
+ biasEnergies[biasIdx] = notANumber();
+ return;
+ }
  int lo[3], hi[3];
  double alpha[3], active[3] = {1.0, 1.0, 1.0};
  for (int d = 0; d < D; d++) {
@@ -3676,6 +3978,7 @@ KERNEL void metaDDeposit(
 ) {
  double V = biasEnergies[biasEnergyIdx];
  double height = (heightInvFactor > 0.0) ? h0 * exp(-V * heightInvFactor) : h0;
+ if (!finiteValue(V)) return;   // a CV was not finite
  for (int idx = GLOBAL_ID; idx < totalPoints; idx += GLOBAL_SIZE) {
  double exponent = 0.0;
  for (int d = 0; d < D; d++) {
@@ -3710,7 +4013,7 @@ KERNEL void metaDGatherCVs(
 // ---------------------------------------------------------------------------
 // PBMETAD-specific kernels: log-sum-exp combining and per-sub-grid evaluation.
 // ---------------------------------------------------------------------------
-extern const string kPBMetaDKernelSrc = R"(
+extern const string kPBMetaDKernelSrc = kCVHelperSrc + R"(
 // Per-sub-grid eval: 1-D linear interpolation writing to localEnergy/localGrad.
 // Does NOT write to biasEnergies or cvBiasGradients (combineKernel does that).
 KERNEL void pbmetaDSubgridEval(
@@ -3726,10 +4029,20 @@ KERNEL void pbmetaDSubgridEval(
  int subgridIdx
 ) {
  if (GLOBAL_ID != 0) return;
+ if (!finiteValue(cvValues[cvIdxList[0]])) {
+  localEnergy[subgridIdx] = notANumber();
+  localGrad[subgridIdx] = 0.0;
+  return;
+ }
  double frac = (cvValues[cvIdxList[0]] - origin[0]) * invSpacing[0];
  int N = actualPoints[0];
  int lo, hi;
  double alpha;
+ // Outside a non-periodic grid the energy is the constant edge value, so the
+ // gradient must be zero there (same convention as metaDEvalBias); keeping the
+ // slope of the last cell would apply a force that is not the derivative of
+ // the reported energy.
+ double active = 1.0;
  if (periodic[0]) {
   frac = frac - floor(frac / (double)N) * (double)N;
   if (frac < 0.0) frac += (double)N;
@@ -3737,6 +4050,7 @@ KERNEL void pbmetaDSubgridEval(
   alpha = frac - lo;
   hi = (lo + 1) % N;
  } else {
+  if (frac < 0.0 || frac > (double)(N - 1)) active = 0.0;
   if (frac < 0.0) frac = 0.0;
   if (frac > (double)(N - 1)) frac = (double)(N - 1);
   lo = (int)frac; if (lo >= N - 1) lo = N - 2;
@@ -3746,7 +4060,7 @@ KERNEL void pbmetaDSubgridEval(
  double vlo = grid[lo];
  double vhi = grid[hi];
  localEnergy[subgridIdx] = vlo * (1.0 - alpha) + vhi * alpha;
- localGrad[subgridIdx]   = (vhi - vlo) * invSpacing[0];
+ localGrad[subgridIdx]   = (vhi - vlo) * invSpacing[0] * active;
 }
 
 // Combine N sub-grid values into log-sum-exp PBMETAD bias.
@@ -3797,6 +4111,7 @@ KERNEL void pbmetaDDeposit(
  double Vi = localEnergy[subgridIdx];
  double wi = softmaxWeights[subgridIdx];
  double height = (heightInvFactor > 0.0) ? wi * h0 * exp(-Vi * heightInvFactor) : wi * h0;
+ if (!finiteValue(height)) return;   // a CV was not finite
  for (int idx = GLOBAL_ID; idx < totalPoints; idx += GLOBAL_SIZE) {
   int bi = idx;
   double pos = origin[0] + (double)bi / invSpacing[0];
@@ -3893,7 +4208,19 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  // same kind occupy a contiguous run of value slots (the per-kind kernels index as
  // firstCVIndex + i, so interleaving kinds would corrupt the slot mapping).
  {
+ // A System is periodic if any of its forces is; OpenMM then has a meaningful box (a
+ // vacuum System still carries a default one). Forces that cannot tell throw.
+ auto systemIsPeriodic = [&]() {
+ for (int f = 0; f < system.getNumForces(); f++) {
+ try {
+ if (system.getForce(f).usesPeriodicBoundaryConditions())
+ return true;
+ } catch (...) {}
+ }
+ return false;
+ };
  int numParticles = system.getNumParticles();
+ std::set<int> cvAtomSet; // atoms whose coordinates are read by some CV
  std::map<int,int> kindFirst, kindCount; // value-slot contiguity per kind
  int vIdx = 0;
  for (int i = 0; i < numSpecs; i++) {
@@ -3901,6 +4228,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  force.getCollectiveVariableInfo(i, cvType, atoms, params);
  auto err = [&](const string& m){ throw OpenMMException("GluedForce CV " + std::to_string(i) + ": " + m); };
  auto needA = [&](int n){ if ((int)atoms.size() < n) err("expected >= " + std::to_string(n) + " atoms, got " + std::to_string(atoms.size())); };
+ auto exactA = [&](int n){ if ((int)atoms.size() != n) err("expected " + std::to_string(n) + " atoms, got " + std::to_string(atoms.size())); };
  auto needP = [&](int n){ if ((int)params.size() < n) err("expected >= " + std::to_string(n) + " parameters, got " + std::to_string(params.size())); };
  for (double value : params)
  if (!std::isfinite(value)) err("parameters must be finite");
@@ -3922,16 +4250,24 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  for (size_t j = begin; j < end; ++j) mass += system.getParticleMass(atoms[j]);
  return mass;
  };
+ // Rational switch (1-x^n)/(1-x^m): r0 > 0 and m > n > 0 are required for it
+ // to be a switching function at all (r0 = 0 divides by zero, n = m is the
+ // constant 1, m < n diverges at large distance).
+ auto needSwitch = [&](double r0, double n, double m, const char* what) {
+ if (!(r0 > 0) || !std::isfinite(r0)) err(string(what) + " switching distance r0 must be positive");
+ if (!(n > 0) || !(m > n) || !std::isfinite(m))
+ err(string(what) + " switching exponents must satisfy m > n > 0");
+ };
  int nValues = 1;
  bool enforceContig = true;
  switch (cvType) {
- case GluedForce::CV_DISTANCE: needA(2); break;
- case GluedForce::CV_ANGLE: needA(3); break;
- case GluedForce::CV_DIHEDRAL: needA(4); break;
+ case GluedForce::CV_DISTANCE: exactA(2); break;
+ case GluedForce::CV_ANGLE: exactA(3); break;
+ case GluedForce::CV_DIHEDRAL: exactA(4); break;
  case GluedForce::CV_COM_DISTANCE: {
  needA(2); needP(1);
  double n1 = params[0];
- if (n1 != floor(n1) || n1 < 1 || n1 >= atoms.size()) err("invalid COM group size");
+ if (n1 != floor(n1) || n1 < 1 || n1 >= atoms.size()) err("the size of COM group 1 must be an integer from 1 to the number of atoms minus 1");
  if (totalMass(0, size_t(n1)) <= 0 || totalMass(size_t(n1), atoms.size()) <= 0)
  err("COM groups must have positive total mass");
  break;
@@ -3941,14 +4277,16 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  if (totalMass(0, atoms.size()) <= 0) err("gyration requires positive total mass");
  break;
  case GluedForce::CV_COORDINATION: needA(2); needP(3);
- if (atoms[0] < 1 || atoms[0] >= (int)atoms.size()) err("coordination group-A size atoms[0]=" + std::to_string(atoms[0]) + " invalid"); break;
+ if (atoms[0] < 1 || atoms[0] >= (int)atoms.size()) err("coordination group-A size atoms[0]=" + std::to_string(atoms[0]) + " invalid");
+ needSwitch(params[0], params[1], params[2], "coordination");
+ break;
  case GluedForce::CV_RMSD:
  needA(1);
  if (params.size() != 3 * atoms.size()) err("RMSD requires exactly 3 reference coordinates per atom (no masses)");
  break;
  case GluedForce::CV_PATH: {
  needA(1); needP(2);
- if (params[0] <= 0 || params[1] != floor(params[1])) err("invalid path lambda or frame count");
+ if (params[0] <= 0 || params[1] != floor(params[1])) err("path CV requires lambda > 0 and an integer frame count");
  int N = (int)params[1];
  if (N < 2) err("path needs >= 2 frames");
  if (N > 128) err("path frame count " + std::to_string(N) + " exceeds MAX_PATH_FRAMES=128");
@@ -3956,7 +4294,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  nValues = 2;
  break;
  }
- case GluedForce::CV_POSITION: needA(1); needP(1); needComponent(params[0], 2, "Cartesian"); break;
+ case GluedForce::CV_POSITION: exactA(1); needP(1); needComponent(params[0], 2, "Cartesian"); break;
  case GluedForce::CV_DRMSD:
  needA(2);
  if (atoms.size() % 2 || params.size() != atoms.size()/2) err("DRMSD needs one reference distance per atom pair");
@@ -3964,28 +4302,59 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  case GluedForce::CV_CONTACTMAP:
  needA(2);
  if (atoms.size() % 2 || params.size() != 2*atoms.size()) err("contact map needs [r0,n,m,w] per atom pair");
+ for (size_t pp = 0; pp + 3 < params.size(); pp += 4)
+ needSwitch(params[pp], params[pp+1], params[pp+2], "contact map");
  break;
- case GluedForce::CV_PLANE: needA(3); needP(1); needComponent(params[0], 2, "plane"); break;
+ case GluedForce::CV_PLANE: exactA(3); needP(1); needComponent(params[0], 2, "plane"); break;
  case GluedForce::CV_PROJECTION:
- needA(2); needP(3);
+ exactA(2); needP(3);
  if (params[0]*params[0] + params[1]*params[1] + params[2]*params[2] <= 0) err("projection direction must be nonzero");
  break;
- case GluedForce::CV_VOLUME: break;
- case GluedForce::CV_CELL: needP(1); needComponent(params[0], 2, "cell"); break;
- case GluedForce::CV_DIPOLE: needA(1); needP((int)atoms.size()+1); break;
+ case GluedForce::CV_VOLUME:
+ case GluedForce::CV_CELL:
+ if (cvType == GluedForce::CV_CELL) { needP(1); needComponent(params[0], 2, "cell"); }
+ if (!systemIsPeriodic()) err("a volume or cell CV needs a System with periodic boundary conditions");
+ break;
+ case GluedForce::CV_DIPOLE: needA(1); needP((int)atoms.size()+1); needComponent(params[atoms.size()], 3, "dipole"); break;
  case GluedForce::CV_PCA: needA(1); needP(6*(int)atoms.size()); break;
- case GluedForce::CV_SECONDARY_STRUCTURE: needA(5); needP(2); break;
+ case GluedForce::CV_SECONDARY_STRUCTURE: {
+ needP(2);
+ if (params.size() != 2 && params.size() != 4)
+ err("secondary structure takes params [subtype, r0] or [subtype, r0, n, m]");
+ double st = params[0];
+ if (st != 0 && st != 1 && st != 2)
+ err("secondary structure subtype must be 0 (alpha), 1 (antiparallel beta) or 2 (parallel beta)");
+ needSwitch(params[1], params.size() == 4 ? params[2] : 8.0, params.size() == 4 ? params[3] : 12.0,
+ "secondary structure");
+ // 5 backbone atoms per residue; one window is 6 residues = 30 atoms. Fewer
+ // atoms give zero windows (and previously an uninitialised GPU array).
+ if (st == 0) {
+ if (atoms.size() < 30 || atoms.size() % 5 != 0)
+ err("alpha-helix content needs 5 backbone atoms (N, CA, CB, C, O) per residue for at least 6 residues");
+ } else if (atoms.size() < 30 || atoms.size() % 30 != 0) {
+ err("beta-sheet content needs a multiple of 30 atoms (5 backbone atoms x 6 residues per strand pair)");
+ }
+ break;
+ }
  case GluedForce::CV_PUCKERING:
  needA(5); needP(2);
  if ((atoms.size() != 5 && atoms.size() != 6) || params[0] != atoms.size())
  err("puckering requires a five- or six-atom ring with params[0] equal to the ring size");
- needComponent(params[1], 2, "puckering");
+ // Five-membered rings have two puckering coordinates (0, 1); six-membered
+ // rings have three (0, 1, 2).
+ needComponent(params[1], atoms.size() == 5 ? 1 : 2, "puckering");
  break;
- case GluedForce::CV_ERMSD: { needP(1); int N=(int)(params[0]+0.5); if (N < 1) err("eRMSD needs >= 1 residue"); if (N > 64) err("eRMSD residue count " + std::to_string(N) + " exceeds kernel limit 64"); needA(3*N); needP(2 + 4*N*(N-1)); } break;
+ case GluedForce::CV_ERMSD: { needP(1); int N=(int)(params[0]+0.5); if (N < 2) err("eRMSD needs at least 2 residues"); if (N > 64) err("eRMSD residue count " + std::to_string(N) + " exceeds kernel limit 64"); needA(3*N); needP(2 + 4*N*(N-1)); } break;
  case GluedForce::CV_ENERGY: break; // total potential energy; no atoms/params (inner-context eval)
  case GluedForce::CV_EXPRESSION: enforceContig = false; break; // stores its own output index
  case GluedForce::CV_PYTORCH: enforceContig = false; break; // stores its own output index
  default: err("unknown CV type " + std::to_string(cvType));
+ }
+ // Energy, expression, volume and cell CVs read no atomic coordinates.
+ if (cvType != GluedForce::CV_EXPRESSION && cvType != GluedForce::CV_ENERGY &&
+     cvType != GluedForce::CV_VOLUME && cvType != GluedForce::CV_CELL) {
+ size_t firstAtom = (cvType == GluedForce::CV_COORDINATION) ? 1 : 0;
+ for (size_t ai = firstAtom; ai < atoms.size(); ++ai) cvAtomSet.insert(atoms[ai]);
  }
  if (enforceContig) {
  if (kindFirst.find(cvType) == kindFirst.end()) kindFirst[cvType] = vIdx;
@@ -3995,6 +4364,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  }
  vIdx += nValues;
  }
+ unwrapAtomsUser_.assign(cvAtomSet.begin(), cvAtomSet.end());
  }
 
  int cvValueIdx = 0; // running CV value index (2 per PATH, 1 per others)
@@ -4041,7 +4411,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  comDistanceCVAtomCount_.push_back(totalAtoms);
  for (int a = 0; a < totalAtoms; a++) {
  comDistanceUserAtoms_.push_back(atoms[a]);
- comDistanceMassData_.push_back((float)system.getParticleMass(atoms[a]));
+ comDistanceMassData_.push_back(system.getParticleMass(atoms[a]));
  }
  plan_.numCOMDistanceCVs++;
  cvValueIdx += 1;
@@ -4055,7 +4425,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  // gyrationUserAtoms_.size().
  for (int a : atoms) {
  gyrationUserAtoms_.push_back(a);
- gyrationMassData_.push_back((float)system.getParticleMass(a));
+ gyrationMassData_.push_back(system.getParticleMass(a));
  }
  plan_.numGyrationCVs++;
  cvValueIdx += 1;
@@ -4068,7 +4438,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  for (int a = 1; a <= totalAtoms; a++)
  coordUserAtoms_.push_back(atoms[a]);
  for (int p = 0; p < 3; p++)
- coordParamData_.push_back((float)params[p]);
+ coordParamData_.push_back(params[p]);
  plan_.numCoordCVs++;
  cvValueIdx += 1;
  } else if (cvType == GluedForce::CV_RMSD) {
@@ -4198,13 +4568,16 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  plan_.numPCACVs++;
  cvValueIdx += 1;
  } else if (cvType == GluedForce::CV_SECONDARY_STRUCTURE) {
- // atoms=backbone list (5 per residue: N,CA,CB,C,O); params[0]=subtype, params[1]=r0 (nm)
+ // atoms=backbone list (5 per residue: N,CA,CB,C,O); params = [subtype, r0 (nm)] or
+ // [subtype, r0, n, m] (switch exponents, default 8/12)
  if (plan_.numSecStrCVs == 0) plan_.secStrFirstCVIndex = cvValueIdx;
  int N = (int)atoms.size();
  secStrNAtoms_.push_back(N);
  for (int a : atoms) secStrUserAtoms_.push_back(a);
  secStrParamData_.push_back((float)params[0]); // subtype
  secStrParamData_.push_back((float)params[1]); // r0
+ secStrParamData_.push_back(params.size() >= 4 ? (float)params[2] : 8.0f);  // n (PLUMED NN)
+ secStrParamData_.push_back(params.size() >= 4 ? (float)params[3] : 12.0f); // m (PLUMED MM)
  plan_.numSecStrCVs++;
  cvValueIdx += 1;
  } else if (cvType == GluedForce::CV_PUCKERING) {
@@ -4277,7 +4650,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  // Compute SS total windows (30 Jacobian entries per window)
  int secStrTotalWindows = 0;
  for (int c = 0; c < plan_.numSecStrCVs; c++) {
- int subtype = (int)secStrParamData_[2*c];
+ int subtype = (int)secStrParamData_[4*c];
  int N = secStrNAtoms_[c];
  // Alpha: N/5 backbone atoms per residue, sliding by 1 residue
  // Beta: stride-30 windows
@@ -4311,6 +4684,8 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  }
 
  plan_.cvValues.initialize<double>(cc_, numCVs, "cvValues");
+ // Readable before the first evaluation (getLastCVValues): no value yet, not old memory.
+ plan_.cvValues.upload(vector<double>(numCVs, std::numeric_limits<double>::quiet_NaN()));
  plan_.cvBiasGradients.initialize<double>(cc_, numCVs, "cvBiasGradients");
  cc_.addAutoclearBuffer(plan_.cvBiasGradients);
 
@@ -4333,12 +4708,12 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  int N = plan_.numCOMDistanceCVs;
  plan_.comDistanceAtomOffsets.initialize<int>(cc_, 2*N+1, "comDistanceAtomOffsets");
  plan_.comDistanceAtoms.initialize<int>(cc_, comDistanceTotalAtoms, "comDistanceAtoms");
- plan_.comDistanceMasses.initialize<float>(cc_, comDistanceTotalAtoms, "comDistanceMasses");
- plan_.comDistanceTotalMasses.initialize<float>(cc_, 2*N, "comDistanceTotalMasses");
+ plan_.comDistanceMasses.initialize<double>(cc_, comDistanceTotalAtoms, "comDistanceMasses");
+ plan_.comDistanceTotalMasses.initialize<double>(cc_, 2*N, "comDistanceTotalMasses");
 
  // Build interleaved offsets and compute total masses (masses don't change with reorder)
  vector<int> offsets(2*N+1);
- vector<float> totMasses(2*N);
+ vector<double> totMasses(2*N);
  int cursor = 0;
  for (int c = 0; c < N; c++) {
  int ng1 = comDistanceNGroup1_[c];
@@ -4346,7 +4721,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  int ng2 = total - ng1;
  offsets[2*c] = cursor;
  offsets[2*c+1] = cursor + ng1;
- float m1 = 0, m2 = 0;
+ double m1 = 0, m2 = 0;
  for (int j = 0; j < ng1; j++) m1 += comDistanceMassData_[cursor + j];
  for (int j = ng1; j < total; j++) m2 += comDistanceMassData_[cursor + j];
  totMasses[2*c] = m1;
@@ -4363,15 +4738,15 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  int N = plan_.numGyrationCVs;
  plan_.gyrationAtomOffsets.initialize<int>(cc_, N+1, "gyrationAtomOffsets");
  plan_.gyrationAtoms.initialize<int>(cc_, gyrationTotalAtoms, "gyrationAtoms");
- plan_.gyrationMasses.initialize<float>(cc_, gyrationTotalAtoms, "gyrationMasses");
- plan_.gyrationTotalMasses.initialize<float>(cc_, N, "gyrationTotalMasses");
+ plan_.gyrationMasses.initialize<double>(cc_, gyrationTotalAtoms, "gyrationMasses");
+ plan_.gyrationTotalMasses.initialize<double>(cc_, N, "gyrationTotalMasses");
 
  vector<int> offsets(N+1);
- vector<float> totMasses(N);
+ vector<double> totMasses(N);
  int cursor = 0;
  for (int c = 0; c < N; c++) {
  offsets[c] = cursor;
- float m = 0;
+ double m = 0;
  for (int j = 0; j < gyrationNAtoms_[c]; j++)
  m += gyrationMassData_[cursor + j];
  totMasses[c] = m;
@@ -4387,9 +4762,11 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  int N = plan_.numCoordCVs;
  plan_.coordAtomOffsets.initialize<int>(cc_, 2*N+1, "coordAtomOffsets");
  plan_.coordAtoms.initialize<int>(cc_, coordTotalAtoms, "coordAtoms");
- plan_.coordParams.initialize<float>(cc_, 3*N, "coordParams");
+ plan_.coordParams.initialize<double>(cc_, 3*N, "coordParams");
+ plan_.coordEntryCV.initialize<int>(cc_, coordTotalAtoms, "coordEntryCV");
+ plan_.coordContactCounts.initialize<double>(cc_, coordTotalAtoms, "coordContactCounts");
 
- vector<int> offsets(2*N+1);
+ vector<int> offsets(2*N+1), entryCV;
  int cursor = 0;
  for (int c = 0; c < N; c++) {
  int nA = coordNGroup1_[c];
@@ -4397,9 +4774,11 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  offsets[2*c] = cursor;
  offsets[2*c+1] = cursor + nA;
  cursor += total;
+ entryCV.insert(entryCV.end(), total, c);
  }
  offsets[2*N] = cursor;
  plan_.coordAtomOffsets.upload(offsets);
+ plan_.coordEntryCV.upload(entryCV);
  plan_.coordParams.upload(coordParamData_);
  }
 
@@ -4584,7 +4963,7 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  int cursor = 0;
  for (int c = 0; c < numSsCVs; c++) {
  winOff[c] = cursor;
- int subtype = (int)secStrParamData_[2*c];
+ int subtype = (int)secStrParamData_[4*c];
  int N = secStrNAtoms_[c];
  // MUST match the kernel's numWindows and the Jacobian sizing (secStrTotalWindows):
  // alpha = N/5 - 5 windows, beta = N/30. Using (N-5)/(N/6) here over-counted the
@@ -4599,8 +4978,19 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  plan_.secStrWindowOffsets.initialize<int>(cc_, numSsCVs + 1, "secStrWindowOffsets");
  plan_.secStrWindowOffsets.upload(winOff);
  plan_.secStrAtoms.initialize<int>(cc_, totalAtoms, "secStrAtoms");
- plan_.secStrParams.initialize<float>(cc_, 2 * numSsCVs, "secStrParams");
+ plan_.secStrParams.initialize<float>(cc_, 4 * numSsCVs, "secStrParams");
  plan_.secStrParams.upload(secStrParamData_);
+ // One GPU thread per window: map each window to its CV, and hold the
+ // per-window switch values that cvSecondaryStructureSum adds up.
+ {
+ int totalWin = winOff[numSsCVs];
+ vector<int> winCV(totalWin);
+ for (int c = 0; c < numSsCVs; c++)
+ for (int gw = winOff[c]; gw < winOff[c + 1]; gw++) winCV[gw] = c;
+ plan_.secStrWindowCV.initialize<int>(cc_, totalWin, "secStrWindowCV");
+ plan_.secStrWindowCV.upload(winCV);
+ plan_.secStrWindowVals.initialize<double>(cc_, totalWin, "secStrWindowVals");
+ }
  // secStrAtoms uploaded in rebuildGpuAtomIndices()
  }
 
@@ -4644,7 +5034,19 @@ void CommonCalcGluedForceKernel::buildPlan(const System& system,
  // ermsdAtoms uploaded in rebuildGpuAtomIndices()
  }
 
+ // Unwrapped-position mirror for the atoms read by CVs (see header comment).
+ if (!unwrapAtomsUser_.empty()) {
+ int nU = (int)unwrapAtomsUser_.size();
+ unwrapAtomsGPU_.initialize<int>(cc_, nU, "gluedUnwrapAtoms");
+ unwrapOffsetsGPU_.initialize<int>(cc_, 4*nU, "gluedUnwrapOffsets");
+ unwrappedPosq_.initialize(cc_, cc_.getPaddedNumAtoms(), cc_.getPosq().getElementSize(),
+ "gluedUnwrappedPosq");
+ unwrapOffsetsHost_.assign(4*nU, 0);
+ unwrapOffsetsDirty_ = true;
+ }
+
  rebuildGpuAtomIndices();
+ *atomOrderDirty_ = false;
 }
 
 // Keeps a device-side inverse atom-order map (user atom -> GPU slot) in sync with a
@@ -4806,9 +5208,13 @@ double CommonCalcGluedForceKernel::execute(ContextImpl& context,
 }
 
 void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
- // Refresh GPU atom indices if OpenMM reordered atoms (Hilbert sort)
- if (cc_.getAtomsWereReordered())
+ // Refresh GPU atom indices if the atom order changed: OpenMM's periodic
+ // Hilbert-sort reorder, or a restored checkpoint (which replaces the order
+ // without raising getAtomsWereReordered(); the listener catches both).
+ if (*atomOrderDirty_ || cc_.getAtomsWereReordered()) {
+ *atomOrderDirty_ = false;
  rebuildGpuAtomIndices();
+ }
 
  // Push box vectors to CV kernels only when the box has actually changed.
  // For NVE/NVT (no barostat) this fires exactly once (first step); for NPT it
@@ -4838,11 +5244,16 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  }
  if (plan_.numGyrationCVs > 0) {
  setPeriodicBoxArgs(cc_, gyrationKernel_, 14);
- gyrationKernel_->setArg(19, periodic);
+ // Gyration is computed from unwrapped coordinates (see
+ // refreshUnwrappedPositions), where folding displacements from the
+ // centre of mass back into the box would be wrong for any group
+ // spanning more than half a box length, so the kernel's minimum-image
+ // step stays off.
+ gyrationKernel_->setArg(19, (int)0);
  }
  if (plan_.numCoordCVs > 0) {
- setPeriodicBoxArgs(cc_, coordKernel_, 13);
- coordKernel_->setArg(18, periodic);
+ setPeriodicBoxArgs(cc_, coordKernel_, 14);
+ coordKernel_->setArg(19, periodic);
  }
  if (plan_.numRMSDCVs > 0) {
  setPeriodicBoxArgs(cc_, rmsdKernel_, 13);
@@ -4870,8 +5281,15 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  }
  if (plan_.numVolumeCVs > 0 || plan_.numCellCVs > 0)
  setPeriodicBoxArgs(cc_, volumeCellKernel_, 6);
+ if (plan_.numSecStrCVs > 0) {
+ setPeriodicBoxArgs(cc_, secStrKernel_, 15);
+ secStrKernel_->setArg(20, periodic);
  }
  }
+ }
+
+ // Unwrap the coordinates of CV atoms (no-op while nothing has been wrapped).
+ refreshUnwrappedPositions();
 
  if (plan_.numDistanceCVs > 0)
  distanceKernel_->execute(plan_.numDistanceCVs);
@@ -4880,11 +5298,13 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  if (plan_.numDihedralCVs > 0)
  dihedralKernel_->execute(plan_.numDihedralCVs);
  if (plan_.numCOMDistanceCVs > 0)
- comDistanceKernel_->execute(plan_.numCOMDistanceCVs);
+ comDistanceKernel_->execute(plan_.numCOMDistanceCVs * groupThreads_, groupThreads_);
  if (plan_.numGyrationCVs > 0)
- gyrationKernel_->execute(plan_.numGyrationCVs);
- if (plan_.numCoordCVs > 0)
- coordKernel_->execute(plan_.numCoordCVs);
+ gyrationKernel_->execute(plan_.numGyrationCVs * groupThreads_, groupThreads_);
+ if (plan_.numCoordCVs > 0) {
+ coordKernel_->execute((int)coordUserAtoms_.size());
+ coordSumKernel_->execute(plan_.numCoordCVs);
+ }
  if (plan_.numRMSDCVs > 0)
  rmsdKernel_->execute(plan_.numRMSDCVs);
  if (plan_.numPathCVs > 0)
@@ -4908,7 +5328,8 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  pcaKernel_->execute(plan_.numPCACVs);
  }
  if (plan_.numSecStrCVs > 0) {
- secStrKernel_->execute(plan_.numSecStrCVs);
+ secStrKernel_->execute(plan_.secStrTotalWindows);   // one thread per window
+ secStrSumKernel_->execute(plan_.numSecStrCVs);
  }
  if (plan_.numPuckeringCVs > 0) {
  puckerKernel_->execute(plan_.numPuckeringCVs);
@@ -4952,7 +5373,6 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  // 3. Forward pass on the shared CUDA stream
  auto* module = static_cast<torch::jit::script::Module*>(pt.model.get());
  module->to(input.device());
- module->zero_grad();
  auto output = module->forward({input}).toTensor().squeeze();
  if (output.numel() != 1 || !output.requires_grad())
      throw OpenMMException("Torch CV must return one differentiable scalar");
@@ -4993,11 +5413,11 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  vector<mm_float4> posqAll(cc_.getPaddedNumAtoms());
  if (cc_.getUseDoublePrecision()) {
  vector<mm_double4> precise(cc_.getPaddedNumAtoms());
- cc_.getPosq().download(precise);
+ currentCVPositions().download(precise);
  for (size_t i = 0; i < precise.size(); ++i)
  posqAll[i] = mm_float4((float)precise[i].x, (float)precise[i].y, (float)precise[i].z, 0);
  } else {
- cc_.getPosq().download(posqAll);
+ currentCVPositions().download(posqAll);
  }
 
  for (auto& pt : pytorchCVPlans_) {
@@ -5014,7 +5434,6 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  .requires_grad_(true);
  auto* module = static_cast<torch::jit::script::Module*>(pt.model.get());
  module->to(input.device());
- module->zero_grad();
  auto output = module->forward({input}).toTensor().squeeze();
  if (output.numel() != 1 || !output.requires_grad())
      throw OpenMMException("Torch CV must return one differentiable scalar");
@@ -5038,8 +5457,8 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  }
 #else
  throw OpenMMException(
- "Glued: PyTorch CVs require the CUDA platform compiled with libtorch "
- "(GLUED_HAS_TORCH). Use a CUDA-capable system with PyTorch installed.");
+ "GLUED: PyTorch CVs require the CUDA platform compiled with libtorch "
+ "(GLUED_HAS_TORCH). Rebuild GLUED with CUDA and libtorch available.");
 #endif
  }
 
@@ -5063,6 +5482,7 @@ void CommonCalcGluedForceKernel::evaluateCVs(ContextImpl& context) {
  // because the inner ComputeContext does not exist at initialize() time.
  if (!energyDeviceInitialized_) {
  energyDeviceInitialized_ = true;
+ if (!innerInvAtomOrder_.isInitialized())
  innerInvAtomOrder_.initialize<int>(cc_, cc_.getPaddedNumAtoms(), "gluedInnerInvAtomOrder");
  EnergyReorderListener* listener = new EnergyReorderListener(cc2, innerInvAtomOrder_);
  cc2.addReorderListener(listener);   // cc2 takes ownership
@@ -5178,8 +5598,10 @@ double CommonCalcGluedForceKernel::evaluateBiases(ContextImpl& context,
  // path above), writes the force factor dV/dU into cvBiasGradients[energyCvIdx]
  // (auto-cleared this step) and the bias value V into its biasEnergies slot; the
  // chain-rule scatter then applies dV/dU·F via the energy CV's single Jacobian (-F).
- for (auto& mt : multithermalBiases_)
+ for (auto& mt : multithermalBiases_) {
+ mt.evalKernel->setArg(10, enthalpyOffset(mt));
  mt.evalKernel->execute(1);
+ }
 
  // D2H only when energy reporting is requested — MetaD height and OPES neff
  // are now fully GPU-resident and no longer need this mirror every step.
@@ -5190,14 +5612,19 @@ double CommonCalcGluedForceKernel::evaluateBiases(ContextImpl& context,
  return biasEnergy;
 }
 
+double CommonCalcGluedForceKernel::enthalpyOffset(const MultithermalBias& mt) {
+ if (mt.pressure == 0.0)
+ return 0.0;
+ Vec3 a, b, c;
+ cc_.getPeriodicBoxVectors(a, b, c);
+ return mt.pressure * a[0] * b[1] * c[2];
+}
+
 bool CommonCalcGluedForceKernel::hasHistory() const {
  return !opesBiases_.empty() || !abmdBiases_.empty() || !metaDGridBiases_.empty() ||
  !pbmetaDGridBiases_.empty() || !opesExpandedBiases_.empty() || !extLagBiases_.empty() ||
  !edsBiases_.empty() || !maxentBiases_.empty() || !multithermalBiases_.empty();
 }
-
-// Device-side deposit and sample counters are 32-bit. Stop before they wrap.
-static const long long kMaxAdaptiveStep = std::numeric_limits<int>::max() - 1;
 
 bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  long long step) {
@@ -5208,9 +5635,6 @@ bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  if (step == lastUpdateStep_ || plan_.numCVs == 0 || !hasHistory())
  return changed;
  lastUpdateStep_ = step;
- if (step >= kMaxAdaptiveStep)
- throw OpenMMException("GLUED: adaptive bias counters support fewer than "
- + std::to_string(kMaxAdaptiveStep) + " MD steps per run");
 
  ContextSelector selector(cc_);
 
@@ -5240,7 +5664,7 @@ bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  o.welfordKernel->execute(1);
  }
 
- // Extended Lagrangian: GPU velocity Verlet every step.
+ // Extended Lagrangian: one leapfrog step of the auxiliary coordinate (see extLagLeapfrog).
  if (!extLagBiases_.empty()) {
  double dt = context.getIntegrator().getStepSize();
  for (auto& el : extLagBiases_) {
@@ -5251,9 +5675,9 @@ bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  }
  if (dt != el.lastDt) {
  el.lastDt = dt;
- el.verletKernel->setArg(6, dt);
+ el.leapfrogKernel->setArg(6, dt);
  }
- el.verletKernel->execute(1);
+ el.leapfrogKernel->execute(1);
  }
  changed = true;
  }
@@ -5272,8 +5696,7 @@ bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  // MaxEnt: update Lagrange multipliers every pace steps.
  for (auto& mx : maxentBiases_) {
  if (!due(mx.pace)) continue;
- int uc = step / mx.pace;   // update count t
- mx.updateKernel->setArg(11, uc);
+ mx.updateKernel->setArg(11, (double)(step / mx.pace));   // update count t
  mx.updateKernel->execute(1);
  changed = true;
  }
@@ -5303,8 +5726,13 @@ bool CommonCalcGluedForceKernel::updateState(ContextImpl& context,
  }
 
  // OPES multithermal: learn per-state ΔF_l every pace steps — fully GPU-resident.
+ // The first due steps only observe the energy, until ΔF_l can be initialised from it;
+ // at step 0 an already-initialised state (restored checkpoint, shared walker) is left
+ // alone.
  for (auto& mt : multithermalBiases_) {
- if (step == 0 || !due(mt.pace)) continue;
+ if (!due(mt.pace)) continue;
+ mt.updateDeltaFKernel->setArg(11, enthalpyOffset(mt));
+ mt.updateDeltaFKernel->setArg(10, (int)(step == 0 ? 1 : 0));
  mt.updateDeltaFKernel->execute(1);
  changed = true;
  }
@@ -5349,7 +5777,7 @@ vector<double> CommonCalcGluedForceKernel::getOPESMetrics(int biasIndex) {
     vector<double> sumWVec(1, 0.0);
     vector<double> swArr(2, 0.0);
     vector<int>    nkVec(1, 0);
-    vector<int>    stepVec(1, 0);
+    vector<double> stepVec(1, 0.0);
     o.logZGPU.download(sumUprobVec);   // misnamed: actually sum_uprob (linear)
     o.sumWeightsGPU.download(sumWVec);     // KDNorm = Σ exp(V/kT)
     o.logSumWGPU.download(swArr);          // {sum_w, sum_w2} for neff
@@ -5358,7 +5786,7 @@ vector<double> CommonCalcGluedForceKernel::getOPESMetrics(int biasIndex) {
 
     int    nker    = nkVec[0];
     double sum_up  = sumUprobVec[0];
-    double counter = (double)stepVec[0];
+    double counter = stepVec[0];
 
     // Variant-dependent KDEnorm:
     //   METAD/uniform: KDEnorm = sum_weights = Σ exp(V/kT)
@@ -5383,6 +5811,15 @@ vector<double> CommonCalcGluedForceKernel::getOPESMetrics(int biasIndex) {
     double neff = (1.0 + sw) * (1.0 + sw) / (1.0 + sw2);
 
     return {zed, rct, (double)nker, neff};
+}
+
+long long CommonCalcGluedForceKernel::getNumOPESDeposits(int biasIndex) {
+    if (biasIndex < 0 || biasIndex >= (int)opesBiases_.size())
+        throw OpenMM::OpenMMException("getNumOPESDeposits: biasIndex out of range");
+    ContextSelector selector(cc_);
+    vector<double> counter(1);
+    opesBiases_[biasIndex].stepCountGPU.download(counter);
+    return (long long)counter[0] - 1;      // the counter starts at 1
 }
 
 vector<float> CommonCalcGluedForceKernel::getKernelSigmas(int biasIndex) {
@@ -5414,6 +5851,34 @@ vector<double> CommonCalcGluedForceKernel::downloadCVValues() {
  vector<double> values(plan_.numCVs);
  plan_.cvValues.download(values);
  return values;
+}
+
+void CommonCalcGluedForceKernel::downloadBiasForces(vector<Vec3>& forces,
+ vector<double>& cvGradients) {
+ ContextSelector selector(cc_);
+ forces.assign(cc_.getNumAtoms(), Vec3());
+ cvGradients.assign(plan_.numCVs, 0.0);
+ if (plan_.numCVs == 0)
+ return;
+ plan_.cvBiasGradients.download(cvGradients);
+ if (plan_.numJacEntries == 0)
+ return;
+ vector<int> gpuAtoms, cvIdx;
+ vector<float> gx, gy, gz;
+ plan_.jacobianAtomIdx.download(gpuAtoms);
+ plan_.jacobianCvIdx.download(cvIdx);
+ plan_.jacobianGradsX.download(gx);
+ plan_.jacobianGradsY.download(gy);
+ plan_.jacobianGradsZ.download(gz);
+ const vector<int>& userAtom = cc_.getAtomIndex();
+ const int energyBegin = plan_.energyFirstJacEntry;
+ const int energyEnd = energyBegin + plan_.numEnergyCVs * cc_.getNumAtoms();
+ for (int j = 0; j < plan_.numJacEntries; j++) {
+ if (j >= energyBegin && j < energyEnd)
+ continue;
+ double g = cvGradients[cvIdx[j]];
+ forces[userAtom[gpuAtoms[j]]] -= Vec3(g * gx[j], g * gy[j], g * gz[j]);
+ }
 }
 
 double CommonCalcGluedForceKernel::downloadLastBias() {

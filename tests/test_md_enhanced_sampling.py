@@ -1,7 +1,7 @@
 """
-End-to-end MD tests for all enhanced sampling methods on alanine dipeptide.
+End-to-end MD tests for all enhanced sampling methods on solvated ACE-ALA-ALA-NME.
 
-System: CHARMM-GUI ADP in a 29 Å TIP3P box, CHARMM36m force field.
+System: see peptide_system.py.
 Each test runs a real MD trajectory and asserts physics-based invariants
 (not just "no crash"):
 
@@ -20,45 +20,23 @@ import pytest
 import openmm as mm
 from openmm.unit import *
 import gluedplugin as gp
+import gpu_platform
+import peptide_system
+
+try:
+    from MultiGPUManager import MultiWalkerPool
+except ImportError:
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
+    from MultiGPUManager import MultiWalkerPool
 
 _KT  = 2.479   # kJ/mol at 300 K
 _PI  = math.pi
 
-# ── System setup (mirrors test_integration_adp.py) ──────────────────────────
-_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_ADP  = os.path.join(_REPO, "adp", "charmm-gui-7782503285", "openmm")
+# ── System setup ──────────────────────────────────────────────────────────────
+pytestmark = pytest.mark.slow
+_SYS_XML, _START = peptide_system.load()
 
-if not os.path.isdir(_ADP):
-    pytest.skip("ADP CHARMM-GUI directory not found", allow_module_level=True)
-
-sys.path.insert(0, _ADP)
-_prev = os.getcwd()
-os.chdir(_ADP)
-from omm_readparams import read_top, read_crd, read_params, read_box
-from omm_vfswitch   import vfswitch
-
-_top    = read_top("step3_input.psf")
-_crd    = read_crd("step3_input.crd")
-_params = read_params("toppar.str")
-_top    = read_box(_top, "sysinfo.dat")
-_base_sys = _top.createSystem(_params,
-                               nonbondedMethod=mm.app.PME,
-                               nonbondedCutoff=1.2 * nanometers,
-                               constraints=mm.app.HBonds,
-                               ewaldErrorTolerance=0.0005)
-_base_sys = vfswitch(_base_sys, _top, type("_I", (), {"r_on": 1.0, "r_off": 1.2})())
-_SYS_XML  = mm.XmlSerializer.serialize(_base_sys)
-os.chdir(_prev)
-
-def _best_platform():
-    for name in ("CUDA", "OpenCL", "CPU"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            continue
-    raise RuntimeError("no OpenMM platform found")
-
-_PLAT = _best_platform()
+_PLAT = gpu_platform.require()
 print(f"\nPlatform: {_PLAT.getName()}", flush=True)
 
 # Minimised reference positions (numpy nm floats, shape [N,3])
@@ -67,7 +45,7 @@ _sys_m  = mm.XmlSerializer.deserialize(_SYS_XML)
 _ctx_m  = mm.Context(_sys_m,
                       mm.LangevinIntegrator(300*kelvin, 1/picosecond, 0.001*picoseconds),
                       _PLAT)
-_ctx_m.setPositions(_crd.positions)
+_ctx_m.setPositions(_START)
 mm.LocalEnergyMinimizer.minimize(_ctx_m, tolerance=100.0, maxIterations=500)
 _MIN_POS = _ctx_m.getState(getPositions=True).getPositions(asNumpy=True)\
                   .value_in_unit(nanometers)
@@ -595,13 +573,13 @@ def test_maxent_drives_cv_toward_target():
           f"(target={math.degrees(target_phi):.1f}°) ✓")
 
 
-# ── Test 12: Multiwalker MetaD — two ADP walkers share one bias grid ──────────
+# ── Test 12: Multiwalker MetaD — two walkers share one history ───────────────
 def test_multiwalker_metad_shared_deposition():
     """Shared MetaD grid accumulates hills from both walkers.
 
-    With identical seeds both walkers follow the same trajectory and deposit
-    at the same phi; after pace steps the shared grid has 2× the hill count,
-    so the MetaD bias energy seen by walker 0 is ≈ 2× the single-walker energy.
+    With identical seeds both walkers follow the same trajectory until the first merge
+    and deposit the same hill at the same phi, so the merged bias is twice the
+    single-walker bias.
     """
     height, sigma, gamma = 3.0, 0.20, 6.0
     pace = 5
@@ -633,20 +611,13 @@ def test_multiwalker_metad_shared_deposition():
                _vi(pace, 360, 1))
     ctx1 = _ctx_langevin(f1, seed=seed)  # same seed → same trajectory
 
-    ptrs = f0.getMultiWalkerPtrs(ctx0, 0)
-    assert len(ptrs) > 0 and ptrs[0] != 0, "getMultiWalkerPtrs returned null pointer"
-    f1.setMultiWalkerPtrs(ctx1, 0, ptrs)
-
     _bias_E(ctx0); _bias_E(ctx1)
-    for _ in range(pace + 1):
-        ctx0.getIntegrator().step(1)
-        ctx1.getIntegrator().step(1)
-
+    pool = MultiWalkerPool([[ctx0, ctx1]], [[f0, f1]], sync_interval=pace + 1)
+    pool.run(pace + 1)
     E_shared = _bias_E(ctx0)  # walker 0 sees both walkers' hills
 
-    # Both walkers deposit at the same phi → shared grid has 2× hill height
-    assert E_shared > E_single * 1.5, (
-        f"Shared MetaD grid should have ~2× energy from 2 walkers: "
+    assert abs(E_shared - 2.0 * E_single) < 0.02 * E_single, (
+        f"two walkers with the same trajectory: "
         f"single={E_single:.3f} kJ/mol  shared={E_shared:.3f} kJ/mol"
     )
     print(f"  Multiwalker MetaD shared deposition: "

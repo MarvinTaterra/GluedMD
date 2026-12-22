@@ -40,11 +40,12 @@ jobs:
           done
           [ -n "$DIRS" ] && ruff check $DIRS
 
-  # ── Build + smoke (Linux, macOS, Windows) ───────────────────────────────────
-  # Goal: verify the code compiles and the public API is intact on all platforms.
-  # No full test suite — real tests run locally via scripts/run_tests.sh.
+  # ── Build + tests (Linux) ───────────────────────────────────────────────────
+  # The runners have no GPU. PoCL provides OpenCL on the CPU, so the kernels run
+  # and the numerical tests check them. CUDA has to be tested locally via
+  # scripts/run_tests.sh.
   build-and-smoke:
-    name: Build + Smoke · ${{ matrix.os }}
+    name: Build + Tests · ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     needs: lint
     strategy:
@@ -82,7 +83,7 @@ jobs:
 
       - name: Install dependencies
         shell: bash -l {0}
-        run: mamba install -y openmm cmake ninja swig numpy pytest
+        run: mamba install -y openmm cmake ninja swig numpy pytest pocl ocl-icd opencl-headers
 
       - name: Configure
         shell: bash -l {0}
@@ -105,6 +106,11 @@ jobs:
         shell: bash -l {0}
         run: python tests/test_api_smoke.py
 
-      - name: Audit and serialization regressions
+      - name: Numerical tests (OpenCL on the CPU)
         shell: bash -l {0}
-        run: python -m pytest tests/test_audit_regressions.py tests/test_xml_serialization.py -q
+        env:
+          GLUED_TEST_PLATFORM: OpenCL
+          POCL_DEVICES: cpu
+        run: |
+          export OCL_ICD_VENDORS="$CONDA_PREFIX/etc/OpenCL/vendors"
+          python -m pytest tests -q -m "not slow"

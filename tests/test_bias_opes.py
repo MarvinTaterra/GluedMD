@@ -155,16 +155,16 @@ def opes_V_1kernel(s_val, s_dep, sigma_dep, gamma, kT, variant=0):
       pz = max(G-eps_eval,0) / (1-eps_dep) [h_stored cancels].
       V = invGF*kT*log(pz+eps_eval).
 
-    variant=1 (FIXED_SIGMA/EXPLORE): host forces invGF=1.0, so:
-      eps_eval = 0 (barrier=0, V_before_kernels=0).
+    variant=1 (fixed sigma, uniform target): bias prefactor invGF=1.0, so:
+      eps_eval = exp(-barrier/kT) = exp(-gamma)  (PLUMED: epsilon=exp(-barrier/
+                 bias_prefactor/kT)); this bounds the bias below by -barrier.
       eps_dep = exp(-gamma) (from cutoff2=2*gamma/invGF=2*gamma).
-      h_stored = exp(0) = 1 (V_before=0, no height correction since sig=sigma0).
-      pz = G / (1-eps_dep).
-      V = kT*log(pz).
+      pz = (G-eps_dep) / (1-eps_dep).
+      V = kT*log(pz+eps_eval).
     """
     if variant == 1:
         igf      = 1.0
-        eps_eval = 0.0
+        eps_eval = math.exp(-gamma)
         cutoff2  = 2.0 * gamma            # = 2*gamma/invGF with invGF=1
         eps_dep  = math.exp(-0.5 * cutoff2)  # exp(-gamma)
     else:
@@ -346,8 +346,8 @@ def test_opes_explore_variant(platform):
     """OPES variant=1 (FIXED_SIGMA): sigma = sigma0, no Silverman adaptation.
 
     Uses gamma=10 (not 1e9) to avoid float underflow in exp(-gamma) weights.
-    For variant=1 the host forces invGF=1.0, giving: barrier=0, eps_eval=0,
-    eps_dep=exp(-gamma). V_before_kernels = 0 (not -kT*gamma like variant=0).
+    For variant=1 the bias prefactor is invGF=1.0 and eps=exp(-gamma) for both
+    evaluation and deposition, so the bias is bounded below by -gamma*kT.
     With variant=0 the stored sigma would be opes_silverman_sigma(sigma0,gamma).
     With variant=1 the stored sigma is sigma0 exactly.
     """
@@ -362,12 +362,19 @@ def test_opes_explore_variant(platform):
     ctx.setPositions([mm.Vec3(0,0,0), mm.Vec3(s_eval,0,0), mm.Vec3(5,5,5)])
     E_gpu = get_energy(ctx)
 
-    # variant=1 → invGF=1 (host-forced), eps_eval=0, eps_dep=exp(-gamma), sigma=sigma0.
+    # variant=1 → invGF=1, eps_eval=eps_dep=exp(-gamma), sigma=sigma0.
     V_ref = opes_V_1kernel(s_eval, s_dep, sigma0, gamma, kT, variant=1)
 
     assert abs(E_gpu - V_ref) < TOL_E, \
         f"E_gpu={E_gpu:.6f}, V_ref={V_ref:.6f}  (sigma0={sigma0}, no Silverman)"
-    print(f"  test_opes_explore_variant: OK  (E={E_gpu:.6f}, ref={V_ref:.6f})")
+
+    # Far outside every kernel the bias must sit at its floor, -barrier = -gamma*kT
+    # (with eps=0 it dropped to kT*log(1e-30), about -69 kT).
+    ctx.setPositions([mm.Vec3(0,0,0), mm.Vec3(s_dep + 20*sigma0,0,0), mm.Vec3(5,5,5)])
+    E_far = get_energy(ctx)
+    assert abs(E_far - (-gamma * kT)) < 1e-3, \
+        f"fixed-sigma OPES floor: E_far={E_far:.6f}, expected {-gamma*kT:.6f}"
+    print(f"  test_opes_explore_variant: OK  (E={E_gpu:.6f}, ref={V_ref:.6f}, floor={E_far:.4f})")
 
 
 def test_opes_energy_sign(platform):

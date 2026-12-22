@@ -1,9 +1,9 @@
 """
-Replica exchange tests on alanine dipeptide.
+Replica exchange tests on solvated ACE-ALA-ALA-NME (see peptide_system.py).
 
 Tests:
   1. H-REUS config swap — positions are actually exchanged on acceptance
-  2. H-REUS acceptance rate — 4 harmonic windows, 15–55 % expected
+  2. H-REUS acceptance rate — 4 harmonic windows, some but not all swaps accepted
   3. H-REUS restraint confinement — each replica stays near its phi target
   4. T-REMD acceptance rate — 4 temperatures, no bias
   5. Bias state sync — MetaD grid is correctly broadcast to a second replica
@@ -14,6 +14,8 @@ import pytest
 import openmm as mm
 from openmm.unit import *
 import gluedplugin as gp
+import gpu_platform
+import peptide_system
 
 # --- locate ReplicaExchange (installed or from source tree) ---
 try:
@@ -23,42 +25,11 @@ except ImportError:
     sys.path.insert(0, os.path.abspath(_SRC))
     from ReplicaExchange import ReplicaExchange
 
-# ── System setup (same as test_md_enhanced_sampling.py) ─────────────────────
-_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_ADP  = os.path.join(_REPO, "adp", "charmm-gui-7782503285", "openmm")
+# ── System setup ──────────────────────────────────────────────────────────────
+pytestmark = pytest.mark.slow
+_SYS_XML, _START = peptide_system.load()
 
-if not os.path.isdir(_ADP):
-    pytest.skip("ADP CHARMM-GUI directory not found", allow_module_level=True)
-
-sys.path.insert(0, _ADP)
-_prev = os.getcwd()
-os.chdir(_ADP)
-from omm_readparams import read_top, read_crd, read_params, read_box
-from omm_vfswitch   import vfswitch
-
-_top    = read_top("step3_input.psf")
-_crd    = read_crd("step3_input.crd")
-_params = read_params("toppar.str")
-_top    = read_box(_top, "sysinfo.dat")
-_base_sys = _top.createSystem(_params,
-                               nonbondedMethod=mm.app.PME,
-                               nonbondedCutoff=1.2 * nanometers,
-                               constraints=mm.app.HBonds,
-                               ewaldErrorTolerance=0.0005)
-_base_sys = vfswitch(_base_sys, _top,
-                     type("_I", (), {"r_on": 1.0, "r_off": 1.2})())
-_SYS_XML  = mm.XmlSerializer.serialize(_base_sys)
-os.chdir(_prev)
-
-def _best_platform():
-    for name in ("CUDA", "OpenCL", "CPU"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            continue
-    raise RuntimeError("no platform")
-
-_PLAT = _best_platform()
+_PLAT = gpu_platform.require()
 print(f"\nPlatform: {_PLAT.getName()}", flush=True)
 
 # Minimised positions
@@ -67,7 +38,7 @@ _sys_m = mm.XmlSerializer.deserialize(_SYS_XML)
 _ctx_m = mm.Context(_sys_m,
                     mm.LangevinIntegrator(300*kelvin, 1/picosecond, 0.001*picoseconds),
                     _PLAT)
-_ctx_m.setPositions(_crd.positions)
+_ctx_m.setPositions(_START)
 mm.LocalEnergyMinimizer.minimize(_ctx_m, tolerance=100.0, maxIterations=500)
 _MIN_POS = _ctx_m.getState(getPositions=True).getPositions(asNumpy=True)\
                   .value_in_unit(nanometers)
@@ -140,7 +111,7 @@ def test_hremd_positions_are_swapped():
         f = _new_force()
         f.addCollectiveVariable(gp.GluedForce.CV_DIHEDRAL, _vi(*PHI), _vd())
         f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0),
-                  _vd(math.radians(-90), 50.0), _vi())
+                  _vd(50.0, math.radians(-90)), _vi())
         ctx = _ctx_langevin(f, seed=seed)
         _prime(ctx)
         return ctx, f
@@ -189,9 +160,15 @@ def test_hremd_positions_are_swapped():
 
 # ── Test 2: H-REUS acceptance rate ──────────────────────────────────────────
 def test_hremd_acceptance_rate():
-    """4 harmonic windows spaced 30° apart should give 15–55 % acceptance."""
-    k_harm  = 50.0              # kJ/mol/rad^2 → σ ≈ 13° for good overlap
-    spacing = math.radians(30)  # 30° window spacing
+    """4 harmonic windows with the spacing recommended in the docs do exchange.
+
+    In equilibrium purely harmonic windows would accept erfc(d sqrt(κ/kT)/2) = 33 %.
+    This run is far too short to measure that, so the bounds only exclude windows
+    that never or always exchange. The acceptance probability itself is tested in
+    test_walker_pool_and_exchange.py.
+    """
+    k_harm  = 30.0              # kJ/mol/rad^2 → σ ≈ 16°
+    spacing = 0.4               # rad (23°)
     phi_0   = -_PI / 2.0 - spacing  # start 30° below -90°
     targets = [phi_0 + i * spacing for i in range(4)]
     n_cycles  = 60
@@ -201,7 +178,7 @@ def test_hremd_acceptance_rate():
     for i, t in enumerate(targets):
         f = _new_force()
         f.addCollectiveVariable(gp.GluedForce.CV_DIHEDRAL, _vi(*PHI), _vd())
-        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(t, k_harm), _vi())
+        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(k_harm, t), _vi())
         ctx = _ctx_langevin(f, seed=100 + i)
         _prime(ctx)
         replicas.append((ctx, f))
@@ -211,8 +188,8 @@ def test_hremd_acceptance_rate():
     re.run(n_cycles, steps_per_cycle=steps_cyc)
 
     acc = re.acceptance_rate
-    assert 0.10 <= acc <= 0.65, \
-        f"H-REUS acceptance rate {acc:.2%} outside expected 10–65 %"
+    assert 0.05 <= acc <= 0.95, \
+        f"H-REUS acceptance rate {acc:.2%} outside 5–95 %"
 
     print(f"  H-REUS acceptance rate: {acc:.1%} ✓  "
           f"({re._n_accepted}/{re._n_attempts} proposals)")
@@ -233,7 +210,7 @@ def test_hremd_replicas_confined():
     for i, t in enumerate(targets):
         f = _new_force()
         f.addCollectiveVariable(gp.GluedForce.CV_DIHEDRAL, _vi(*PHI), _vd())
-        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(t, k_harm), _vi())
+        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(k_harm, t), _vi())
         ctx = _ctx_langevin(f, seed=200 + i)
         _prime(ctx)
         replicas.append((ctx, f))
@@ -392,7 +369,7 @@ def test_pair_acceptance_rate_tracking():
     for i, t in enumerate(targets):
         f = _new_force()
         f.addCollectiveVariable(gp.GluedForce.CV_DIHEDRAL, _vi(*PHI), _vd())
-        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(t, k_harm), _vi())
+        f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(k_harm, t), _vi())
         ctx = _ctx_langevin(f, seed=400 + i)
         _prime(ctx)
         replicas.append((ctx, f))

@@ -8,6 +8,7 @@
 #include "openmm/Platform.h"
 #include "openmm/System.h"
 #include <string>
+#include <memory>
 #include <vector>
 
 namespace GluedPlugin {
@@ -34,6 +35,7 @@ public:
                          OpenMM::ContextImpl* innerImpl) override {
         innerContext_ = inner;
         innerContextImpl_ = innerImpl;
+        energyDeviceInitialized_ = false;     // rebuild the copy kernels for this Context
     }
 
     void getCurrentCVs(OpenMM::ContextImpl& context,
@@ -41,12 +43,17 @@ public:
 
     std::vector<double> downloadCVValues() override;
     double downloadLastBias() override;
+    void downloadBiasForces(std::vector<OpenMM::Vec3>& forces,
+                            std::vector<double>& cvGradients) override;
 
     std::vector<char> getBiasStateBytes() override;
     void setBiasStateBytes(const std::vector<char>& bytes) override;
 
     // Returns [zed, rct, nker, neff] for the biasIndex-th OPES bias.
     std::vector<double> getOPESMetrics(int biasIndex) override;
+
+    // Number of kernels the biasIndex-th OPES bias has deposited (merged ones included).
+    long long getNumOPESDeposits(int biasIndex) override;
 
     // Flat per-kernel σ buffer (numKernels * numCVsBias floats).
     std::vector<float> getKernelSigmas(int biasIndex) override;
@@ -96,6 +103,7 @@ private:
 
         OpenMM::ComputeArray cvValues;          // double[numCVs]
         OpenMM::ComputeArray cvBiasGradients;   // double[numCVs]
+        OpenMM::ComputeArray cvPeriodic;        // int[numCVs]: 1 if the CV is an angle on a circle of 2*pi
 
         // Shared bias energy buffer — one slot per bias eval kernel instance.
         // All eval kernels write to biasEnergies[biasEnergyIdx]; execute()
@@ -137,8 +145,8 @@ private:
         int comDistanceFirstJacEntry = 0;
         OpenMM::ComputeArray comDistanceAtomOffsets; // int[2*N+1]
         OpenMM::ComputeArray comDistanceAtoms;       // int[total_com_atoms] GPU idx
-        OpenMM::ComputeArray comDistanceMasses;      // float[total_com_atoms]
-        OpenMM::ComputeArray comDistanceTotalMasses; // float[2*N]
+        OpenMM::ComputeArray comDistanceMasses;      // double[total_com_atoms]
+        OpenMM::ComputeArray comDistanceTotalMasses; // double[2*N]
 
         // Gyration (Rg) CV sub-plan (3.5)
         // API: atoms = atom list, params = masses in same order
@@ -147,8 +155,8 @@ private:
         int gyrationFirstJacEntry = 0;
         OpenMM::ComputeArray gyrationAtomOffsets;    // int[N+1]
         OpenMM::ComputeArray gyrationAtoms;          // int[total_rg_atoms] GPU idx
-        OpenMM::ComputeArray gyrationMasses;         // float[total_rg_atoms]
-        OpenMM::ComputeArray gyrationTotalMasses;    // float[N]
+        OpenMM::ComputeArray gyrationMasses;         // double[total_rg_atoms]
+        OpenMM::ComputeArray gyrationTotalMasses;    // double[N]
 
         // Coordination number CV sub-plan (3.6)
         // API: atoms[0]=nA, atoms[1..nA]=group A, rest=group B; params=[r0,n,m]
@@ -158,7 +166,9 @@ private:
         int coordFirstJacEntry = 0;
         OpenMM::ComputeArray coordAtomOffsets;       // int[2*N+1]
         OpenMM::ComputeArray coordAtoms;             // int[total_coord_atoms] GPU idx
-        OpenMM::ComputeArray coordParams;            // float[3*N]: [r0,n,m] per CV
+        OpenMM::ComputeArray coordParams;            // double[3*N]: [r0,n,m] per CV
+        OpenMM::ComputeArray coordEntryCV;           // int[total_coord_atoms]: CV of the entry
+        OpenMM::ComputeArray coordContactCounts;     // double[total_coord_atoms]
 
         // RMSD CV sub-plan (3.7) — no-fit (TYPE=SIMPLE) positional RMSD
         // API: atoms = atom list; params = [x0,y0,z0, x1,y1,z1, ...] reference nm
@@ -273,7 +283,9 @@ private:
         OpenMM::ComputeArray secStrAtomOffsets;   // int[numSsCVs+1]
         OpenMM::ComputeArray secStrWindowOffsets; // int[numSsCVs+1] prefix sum of numWindows
         OpenMM::ComputeArray secStrAtoms;         // int[totalAtoms]
-        OpenMM::ComputeArray secStrParams;        // float[2*numSsCVs]
+        OpenMM::ComputeArray secStrParams;        // float[4*numSsCVs]: subtype, r0, n, m
+        OpenMM::ComputeArray secStrWindowCV;      // int[totalWindows]: owning CV of each window
+        OpenMM::ComputeArray secStrWindowVals;    // double[totalWindows]: per-window switch value
 
         // Cremer-Pople ring puckering CV (3.16).
         // atoms: ring atoms in sequential order (exactly 5 or 6)
@@ -325,7 +337,9 @@ private:
     OpenMM::ComputeKernel dihedralKernel_;
     OpenMM::ComputeKernel comDistanceKernel_;
     OpenMM::ComputeKernel gyrationKernel_;
+    int groupThreads_ = 1;   // threads sharing the atoms of one centre-of-mass or gyration CV
     OpenMM::ComputeKernel coordKernel_;
+    OpenMM::ComputeKernel coordSumKernel_;
     OpenMM::ComputeKernel rmsdKernel_;
     OpenMM::ComputeKernel pathKernel_;
     OpenMM::ComputeKernel positionKernel_;
@@ -337,6 +351,7 @@ private:
     OpenMM::ComputeKernel dipoleKernel_;
     OpenMM::ComputeKernel pcaKernel_;
     OpenMM::ComputeKernel secStrKernel_;
+    OpenMM::ComputeKernel secStrSumKernel_;
     OpenMM::ComputeKernel puckerKernel_;
     OpenMM::ComputeKernel ermsdKernel_;
     OpenMM::ComputeKernel scatterKernel_;
@@ -375,12 +390,12 @@ private:
     };
 
     // Linear coupling bias: V = sum_d k_d * cv_d.
-    // params = [k_0, k_1, ...] (1 float per CV dim)
+    // params = [k_0, k_1, ...] (one per CV dim)
     struct LinearBias {
         int numCVsBias = 0;
         std::vector<int> cvIdxGlobal;
         OpenMM::ComputeArray cvIdxGPU;
-        OpenMM::ComputeArray params;      // float[D]
+        OpenMM::ComputeArray params;      // double[D]
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
     };
@@ -390,13 +405,13 @@ private:
     // wallType=1: LOWER_WALL (activates when s < at)
     // V = kappa * max(0, delta)^n * exp(eps * delta)
     //   where delta = (s-at) for upper, (at-s) for lower
-    // params per dim: [at, kappa, eps, n]  (4 floats)
+    // params per dim: [at, kappa, eps, n]
     struct WallBias {
         int numCVsBias = 0;
         int wallType = 0;
         std::vector<int> cvIdxGlobal;
         OpenMM::ComputeArray cvIdxGPU;
-        OpenMM::ComputeArray params;      // float[4*D]
+        OpenMM::ComputeArray params;      // double[4*D]
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
     };
@@ -407,7 +422,7 @@ private:
         int numCVsBias = 0;
         std::vector<int> cvIdxGlobal;
         OpenMM::ComputeArray cvIdxGPU;    // int[numCVsBias]
-        OpenMM::ComputeArray params;      // float[2*numCVsBias]: [k, s0] per CV
+        OpenMM::ComputeArray params;      // double[2*numCVsBias]: [k, s0] per CV
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
     };
@@ -435,7 +450,6 @@ private:
         // Not kept in sync during simulation; download happens only in getBiasStateBytes().
         double logZCPU = 0.0;
         std::vector<double> runningMean, runningM2;  // staging buffers
-        int nSamples = 0;                            // staging counter
         std::vector<double> kernelCentersCPU;
         std::vector<double> kernelSigmasCPU;
         std::vector<double> kernelLogWeightsCPU;
@@ -447,20 +461,19 @@ private:
         // Welford + logZ — maintained by opesGatherDeposit on GPU
         OpenMM::ComputeArray runningMeanGPU;     // double[D]
         OpenMM::ComputeArray runningM2GPU;       // double[D]
-        OpenMM::ComputeArray nSamplesGPU;        // int[1]
+        OpenMM::ComputeArray nSamplesGPU;        // double[1]
         OpenMM::ComputeArray sigma0GPU;          // double[D]
         OpenMM::ComputeArray logZGPU;            // double[1]
         OpenMM::ComputeArray numKernelsGPU;      // int[1] — committed kernel count (shared by evalKernel and gatherDepositKernel)
         OpenMM::ComputeArray numAllocatedGPU;    // int[1] — slot-claim counter; -1 signals a full table
         OpenMM::ComputeArray sumWeightsGPU;      // double[1] — KDNorm = Σ h_k (uncorrected weight sum)
 
-        // neff accumulation — maintained by opesUpdateNeff on GPU
+        // neff accumulation — maintained by opesGatherDeposit on GPU
         OpenMM::ComputeArray logSumWGPU;         // double[2]: {logSumW, logSumW2}
-        OpenMM::ComputeArray stepCountGPU;       // int[1]
+        OpenMM::ComputeArray stepCountGPU;       // double[1]: 1 + number of deposits
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
         OpenMM::ComputeKernel gatherDepositKernel;
-        OpenMM::ComputeKernel neffKernel;
         OpenMM::ComputeKernel welfordKernel;  // non-null only when adaptiveSigmaStride > 0
     };
 
@@ -499,7 +512,7 @@ private:
         OpenMM::ComputeArray cvIdxGPU;      // int[D]
         OpenMM::ComputeArray rhoMin;        // double[D] — running min of (cv-TO)^2
         OpenMM::ComputeArray toGPU;         // double[D] — target values
-        OpenMM::ComputeArray kappa;         // float[D]
+        OpenMM::ComputeArray kappa;         // double[D]
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
     };
@@ -527,7 +540,7 @@ private:
         double gamma = 10.0;
         double kT    = 2.479;
         int    pace  = 500;
-        int    numDeposited = 0;
+        long long numDeposited = 0;
         std::vector<double> gridCPU;       // staging buffer for serialization only
         OpenMM::ComputeArray cvIdxGPU;
         OpenMM::ComputeArray grid;          // double[totalGridPoints]
@@ -578,15 +591,15 @@ private:
         OpenMM::ComputeArray cvIdxGPU;      // int[D]
         OpenMM::ComputeArray logWeightsGPU; // double[D]
         OpenMM::ComputeArray logZGPU;       // double[1]
-        OpenMM::ComputeArray numUpdatesGPU; // int[1]
+        OpenMM::ComputeArray numUpdatesGPU; // double[1]
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
         OpenMM::ComputeKernel updateLogZKernel;
     };
 
     // Extended Lagrangian / AFED.
-    // Auxiliary coordinates s and momenta p are now integrated fully on the GPU
-    // via extLagVerlet (velocity Verlet) called from updateState().
+    // Auxiliary coordinates s and momenta p (at half steps) are integrated on the GPU
+    // by extLagLeapfrog, called from updateState().
     // s/p CPU vectors are serialization-only staging buffers; filled on demand.
     // params = [kappa_0, mass_0, kappa_1, mass_1, ...]  (2*D values)
     struct ExtLagBias {
@@ -600,12 +613,12 @@ private:
         OpenMM::ComputeArray cvIdxGPU;    // int[D]
         OpenMM::ComputeArray kappaGPU;    // double[D]
         OpenMM::ComputeArray massSGPU;    // double[D]
-        OpenMM::ComputeArray sGPUArr;     // double[D] — maintained by verletKernel
-        OpenMM::ComputeArray pGPUArr;     // double[D] — maintained by verletKernel
+        OpenMM::ComputeArray sGPUArr;     // double[D] — maintained by leapfrogKernel
+        OpenMM::ComputeArray pGPUArr;     // double[D] — maintained by leapfrogKernel
         int biasEnergyIdx = -1;
         OpenMM::ComputeKernel evalKernel;
         OpenMM::ComputeKernel initSKernel;
-        OpenMM::ComputeKernel verletKernel;
+        OpenMM::ComputeKernel leapfrogKernel;
     };
 
     // Error Diffusion Sampling (EDS).
@@ -650,15 +663,19 @@ private:
         double kT0 = 2.479;                  // reference kT (kJ/mol)
         double beta0 = 0.0;                  // 1/kT0
         int pace = 500;
+        int observationSteps = 1;            // length of the unbiased window that sets ΔF_l
+        double pressure = 0.0;               // kJ/mol/nm^3; expands H = U + pV instead of U
         int biasEnergyIdx = -1;
+        static const int kObservationSize = 6;  // see multithermalUpdateDeltaF
         std::vector<double> betaMinusBeta0;  // β_l - β0   (length N) — uploaded to betaMinusBeta0GPU
         std::vector<double> deltaF;          // ΔF_l staging buffer (download on demand for serialization)
         double rct = 0.0;                    // c(t) staging (download on demand)
-        long long counter = 1;               // update-counter staging (download on demand)
+        long long counter = 0;               // update-counter staging; 0 = ΔF not initialised yet
         OpenMM::ComputeArray betaMinusBeta0GPU;  // double[N]
         OpenMM::ComputeArray deltaFGPU;          // double[N] — learned on the GPU
         OpenMM::ComputeArray rctGPU;             // double[1]
-        OpenMM::ComputeArray counterGPU;         // double[1] (init 1.0)
+        OpenMM::ComputeArray counterGPU;         // double[1] (init 0.0 = uninitialised)
+        OpenMM::ComputeArray observationGPU;     // double[kObservationSize]
         OpenMM::ComputeKernel evalKernel;
         OpenMM::ComputeKernel updateDeltaFKernel;
     };
@@ -685,6 +702,8 @@ protected:
     std::vector<MultithermalBias>     multithermalBiases_;
 
 private:
+    // p·V at the current box, or 0 if the bias expands the energy alone.
+    double enthalpyOffset(const MultithermalBias& mt);
 
     // MaxEnt (Cesari et al. JCTC 2016): linear bias with adaptive Lagrange multiplier.
     // params    = [kT, sigma, alpha, at_0, kappa_0, tau_0, at_1, kappa_1, tau_1, ...]
@@ -721,6 +740,35 @@ private:
     OpenMM::Vec3 lastBoxA_, lastBoxB_, lastBoxC_;
     bool boxArgsNeedUpdate_ = true;
 
+    // --- Periodic wrapping ---------------------------------------------------
+    // OpenMM periodically translates whole molecules back into the box and
+    // records the shift in the per-atom cell offsets; the coordinates a user
+    // sees from Context.getState() are posq - offset·box. CVs that read absolute
+    // coordinates (position, RMSD, path, PCA) or build group quantities without
+    // a minimum-image convention (COM, gyration, dipole, eRMSD, puckering,
+    // PyTorch) must use those unwrapped coordinates, otherwise they jump by a
+    // box vector when a molecule is wrapped. unwrappedPosq_ mirrors posq for the
+    // atoms referenced by CVs; refreshUnwrappedPositions() keeps it current and
+    // points the CV kernels at it whenever any referenced atom has a non-zero
+    // offset (see CommonCVKernels.cpp).
+    std::vector<int>      unwrapAtomsUser_;     // unique user indices of atoms read by CVs
+    std::vector<int>      unwrapAtomsGpuHost_;  // same atoms as current GPU indices
+    std::vector<int>      unwrapOffsetsHost_;   // 4 ints per atom: offsets last uploaded
+    OpenMM::ComputeArray  unwrapAtomsGPU_;      // int[n]
+    OpenMM::ComputeArray  unwrapOffsetsGPU_;    // int[4n]
+    OpenMM::ComputeArray  unwrappedPosq_;       // real4[paddedNumAtoms]
+    OpenMM::ComputeKernel unwrapKernel_;
+    bool unwrapOffsetsDirty_ = true;            // force re-upload (after reorder)
+    int  cvPositionSource_ = -1;                // -1 unset, 0 posq, 1 unwrappedPosq_
+    // Set by a ReorderListener whenever the atom order changes, including on
+    // Context.loadCheckpoint(), which does not raise getAtomsWereReordered().
+    std::shared_ptr<bool> atomOrderDirty_ = std::make_shared<bool>(true);
+    bool reorderListenerInstalled_ = false;
+    void refreshUnwrappedPositions();
+    void setCVPositionSource(bool unwrapped);
+    // Positions to hand to host-side CV code (PyTorch CPU fallback).
+    OpenMM::ArrayInterface& currentCVPositions();
+
     std::vector<int>    distanceUserAtoms_;
     std::vector<int>    angleUserAtoms_;
     std::vector<int>    dihedralUserAtoms_;
@@ -728,16 +776,16 @@ private:
     std::vector<int>    comDistanceUserAtoms_;
     std::vector<int>    comDistanceNGroup1_;       // n_group1 for each CV
     std::vector<int>    comDistanceCVAtomCount_;   // ng1+ng2 for each CV
-    std::vector<float>  comDistanceMassData_;      // masses in same order as userAtoms
+    std::vector<double> comDistanceMassData_;      // masses in same order as userAtoms
     // Gyration: flat atom list per CV, appended in CV order
     std::vector<int>    gyrationUserAtoms_;
     std::vector<int>    gyrationNAtoms_;        // atom count for each CV
-    std::vector<float>  gyrationMassData_;
+    std::vector<double> gyrationMassData_;
     // Coordination number: flat atom list per CV, appended in CV order
     std::vector<int>    coordUserAtoms_;
     std::vector<int>    coordNGroup1_;          // nA for each CV
     std::vector<int>    coordCVAtomCount_;      // nA+nB for each CV
-    std::vector<float>  coordParamData_;        // [r0,n,m] per CV (3 floats each)
+    std::vector<double> coordParamData_;        // [r0,n,m] per CV
     // RMSD: flat atom list per CV, appended in CV order
     std::vector<int>    rmsdUserAtoms_;
     std::vector<int>    rmsdNAtoms_;            // atom count per CV
@@ -782,7 +830,7 @@ private:
     // Secondary structure CV (3.20) data
     std::vector<int>    secStrUserAtoms_;
     std::vector<int>    secStrNAtoms_;            // atom count per CV
-    std::vector<float>  secStrParamData_;         // [subtype, r0] per CV
+    std::vector<float>  secStrParamData_;         // [subtype, r0, n, m] per CV
     // Puckering CV data
     std::vector<int>    puckerUserAtoms_;         // flat ring atom list (user idx)
     std::vector<int>    puckerNAtoms_;            // ring size (5 or 6) per CV

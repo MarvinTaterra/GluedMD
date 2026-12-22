@@ -209,6 +209,48 @@ def test_reporter_two_cvs(platform):
         os.unlink(tmpname)
 
 
+def test_last_values_are_nan_before_the_first_evaluation(platform):
+    """getLastCVValues returned whatever was in the GPU memory."""
+    ctx, force = make_distance_system([(0, 0, 0), (1.5, 0, 0)], platform)
+    assert math.isnan(force.getLastCVValues(ctx)[0])
+    ctx.getState(getForces=True)
+    assert abs(force.getLastCVValues(ctx)[0] - 1.5) < TOL
+
+
+def test_reporter_values_belong_to_the_reported_time(platform, tmp_path):
+    """A drifting pair: the logged distance is the one at the logged time.
+
+    The force is last evaluated at the start of a step, so without a new
+    evaluation on the report step every line would lag one step behind.
+    """
+    from openmm import app, unit
+
+    topology = app.Topology()
+    residue = topology.addResidue("X", topology.addChain())
+    system = mm.System()
+    for name in ("A", "B"):
+        topology.addAtom(name, app.Element.getBySymbol("Ar"), residue)
+        system.addParticle(1.0)
+    force = gp.GluedForce()
+    atoms = mm.vectori(); atoms.append(0); atoms.append(1)
+    force.addCollectiveVariable(gp.GluedForce.CV_DISTANCE, atoms, mm.vectord())
+    system.addForce(force)
+
+    integrator = mm.VerletIntegrator(0.01)
+    simulation = app.Simulation(topology, system, integrator, platform)
+    simulation.context.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(1, 0, 0)])
+    simulation.context.setVelocities([mm.Vec3(0, 0, 0), mm.Vec3(1, 0, 0)])
+    path = tmp_path / "colvar.dat"
+    simulation.reporters.append(COLVARReporter(str(path), 5, force))
+    simulation.step(20)
+
+    rows = [[float(x) for x in line.split()]
+            for line in path.read_text().splitlines() if not line.startswith("#")]
+    assert [round(t, 5) for t, _ in rows] == [0.05, 0.10, 0.15, 0.20]
+    for time_ps, distance in rows:
+        assert abs(distance - (1.0 + time_ps)) < 1e-4, (time_ps, distance)
+
+
 if __name__ == "__main__":
     plat = get_cuda_platform()
     if plat is None:

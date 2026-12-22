@@ -2,53 +2,57 @@
 #include "GluedForce.h"
 #include "openmm/OpenMMException.h"
 #include "openmm/internal/ContextImpl.h"
+#include "openmm/reference/ReferencePlatform.h"
 
 using namespace GluedPlugin;
 using namespace OpenMM;
 using namespace std;
 
-void ReferenceCalcGluedForceKernel::initialize(const System& system,
-                                                    const GluedForce& force) {
-    numParticles_ = system.getNumParticles();
-    if (force.getNumCollectiveVariableSpecs() > 0 || force.getNumBiases() > 0)
-        throw OpenMMException("The GLUED plugin does not implement CV/bias evaluation on the Reference platform; use the CUDA, OpenCL, or HIP platform.");
+static OpenMMException notAvailable() {
+    return OpenMMException("GLUED: a Context on the CPU or Reference platform holds no CV values "
+                           "or bias state; ask the CUDA or OpenCL Context");
 }
 
-double ReferenceCalcGluedForceKernel::execute(ContextImpl& context,
-                                                   bool includeForces,
-                                                   bool includeEnergy) {
-    // Stage 1.3 stub: no CVs, no biases — return zero energy.
-    // Stages 3+ will populate CV evaluation and bias kernels here.
-    return 0.0;
+void ReferenceCalcGluedForceKernel::addForces(ContextImpl& context, const vector<Vec3>& forces) {
+    vector<Vec3>& total = *reinterpret_cast<ReferencePlatform::PlatformData*>(
+        context.getPlatformData())->forces;
+    for (size_t i = 0; i < forces.size(); i++)
+        total[i] += forces[i];
 }
 
-bool ReferenceCalcGluedForceKernel::updateState(ContextImpl& context,
-                                                     long long step) {
-    return false;  // the Reference stub has no biases
+// GluedForceImpl answers force evaluations of these Contexts itself (mirrorLiveContext).
+double ReferenceCalcGluedForceKernel::execute(ContextImpl&, bool, bool) {
+    throw notAvailable();
 }
 
-void ReferenceCalcGluedForceKernel::getCurrentCVs(ContextImpl& context,
-                                                       vector<double>& values) {
-    values.assign(0, 0.0); // Stage 6
+bool ReferenceCalcGluedForceKernel::updateState(ContextImpl&, long long) {
+    return false;
+}
+
+void ReferenceCalcGluedForceKernel::getCurrentCVs(ContextImpl&, vector<double>&) {
+    throw notAvailable();
 }
 
 vector<double> ReferenceCalcGluedForceKernel::downloadCVValues() {
-    return {}; // Reference platform: CV evaluation not implemented
+    throw notAvailable();
 }
 
 vector<char> ReferenceCalcGluedForceKernel::getBiasStateBytes() {
-    return {}; // Stage 6
+    throw notAvailable();
 }
 
-void ReferenceCalcGluedForceKernel::setBiasStateBytes(
-    const vector<char>& bytes) {
-    // Stage 6
+void ReferenceCalcGluedForceKernel::setBiasStateBytes(const vector<char>&) {
+    throw notAvailable();
 }
 
-vector<double> ReferenceCalcGluedForceKernel::getOPESMetrics(int biasIndex) {
-    return {1.0, 0.0, 0.0, 1.0}; // zed=1, rct=0, nker=0, neff=1 (no OPES on Reference)
+vector<double> ReferenceCalcGluedForceKernel::getOPESMetrics(int) {
+    throw notAvailable();
 }
 
-vector<float> ReferenceCalcGluedForceKernel::getKernelSigmas(int biasIndex) {
-    return {};   // Reference doesn't implement OPES — no kernels to report.
+long long ReferenceCalcGluedForceKernel::getNumOPESDeposits(int) {
+    throw notAvailable();
+}
+
+vector<float> ReferenceCalcGluedForceKernel::getKernelSigmas(int) {
+    throw notAvailable();
 }

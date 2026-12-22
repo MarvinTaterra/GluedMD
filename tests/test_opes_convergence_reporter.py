@@ -6,6 +6,7 @@ pytest's `platform` fixture provides.
 """
 
 import io
+import itertools
 import math
 import sys
 import os
@@ -26,9 +27,16 @@ class _MockForce:
     Two input shapes are accepted:
       * iterable of scalar rct → [zed, rct, nker=10, neff=50.0]
       * iterable of (zed, rct, nker, neff) tuples → returned verbatim
+
+    ``deposits`` gives the deposit count at each check; by default it starts at 100
+    (past the warm-up gate) and grows by one per check.
     """
-    def __init__(self, values):
+    def __init__(self, values, deposits=None):
         self._iter = iter(values)
+        self._deposits = iter(deposits if deposits is not None else itertools.count(100))
+
+    def getNumOPESDeposits(self, context, bias_idx):
+        return next(self._deposits)
 
     def getOPESMetrics(self, context, bias_idx):
         v = next(self._iter)
@@ -220,30 +228,95 @@ def test_reporter_rct_relative_is_scale_invariant():
             f"rct_relative should be scale-invariant; failed at scale={scale}"
 
 
-def test_reporter_neff_rate_criterion():
-    """neff_rate criterion should converge once neff/step stabilizes."""
-    buf = io.StringIO()
-    # neff sequence settling: ratios 0.10, 0.10, 0.10, 0.10 over consecutive checks.
-    # nker held at 100 to clear the warm-up gate.
-    metrics_seq = [
-        (1.0, 0.0,  100, 100.0),   # step 1   neff/step = 100.0
-        (1.0, 0.1,  100, 200.0),   # step 2   100.0
-        (1.0, 0.15, 100, 300.0),   # step 3   100.0
-        (1.0, 0.18, 100, 400.0),   # step 4   100.0
-        (1.0, 0.19, 100, 500.0),   # step 5   100.0  ← drift = 0
-    ]
-    force = _MockForce(metrics_seq)
+def _run_neff(neff, deposits, **options):
+    """Feed a scripted (deposits, neff) history to a neff_rate reporter."""
+    force = _MockForce([(1.0, 0.0, 30, float(y)) for y in neff], deposits)
     sim = _MockSimulation()
     reporter = OPESConvergenceReporter(
-        force, criterion='neff_rate', tol=0.005,
-        check_interval=1, min_consecutive_passes=2,
-        min_kernels=10, post_convergence_steps=0,
-        file=buf, verbose=False)
-    reporter._open()
-    for step in range(len(metrics_seq)):
+        force, criterion='neff_rate', check_interval=500, post_convergence_steps=0,
+        file=io.StringIO(), verbose=False, **options)
+    for n in deposits:
+        sim.currentStep = 500 * n       # deposition pace 500
+        reporter.report(sim, None)
+    return reporter
+
+
+def test_neff_rate_accepts_steady_growth():
+    """A quasi-static bias gains effective samples at a constant rate."""
+    deposits = list(range(50, 1050, 50))
+    assert _run_neff([0.4 * n for n in deposits], deposits).converged
+
+
+@pytest.mark.parametrize("neff", [
+    lambda n: 12.0,                                    # hangs: nothing is gained
+    lambda n: 40.0 if n < 500 else 40 + 2 * (n - 500), # started to sample only now
+    lambda n: 1e-4 * n**2,                             # weights still growing
+    lambda n: 0.4 * n if n < 500 else 200.0,           # stopped half way
+])
+def test_neff_rate_rejects_unsteady_growth(neff):
+    """At pace 500 neff/step is at most 0.002, so a tolerance on its change between two
+    checks accepted every one of these histories."""
+    deposits = list(range(50, 1050, 50))
+    assert not _run_neff([neff(n) for n in deposits], deposits, min_deposits=700).converged
+
+
+def test_neff_rate_works_after_a_restart():
+    """Only the samples gained since the reporter started count."""
+    deposits = list(range(20050, 21050, 50))
+    assert _run_neff([5000 + 0.4 * (n - 20050) for n in deposits], deposits).converged
+    assert not _run_neff([5000.0 for n in deposits], deposits).converged
+
+
+def test_neff_rate_needs_a_lasting_streak():
+    """Passing checks must cover a fifth of the deposits, not only three checks."""
+    deposits = list(range(1000, 2000, 10))
+    linear = [0.4 * (n - 1000) for n in deposits]
+    reporter = _run_neff(linear, deposits)
+    assert reporter.converged
+    # the first check with a drift is the second one, at 10 deposits seen
+    streak = reporter.converged_at_step / 500 - deposits[1]
+    assert streak >= 0.2 * (reporter.converged_at_step / 500 - deposits[0])
+
+
+@pytest.mark.parametrize("criterion", ['rct_relative', 'neff_rate', 'rct_absolute'])
+def test_checks_without_a_new_deposit_do_not_count(criterion):
+    """Nothing can change between two deposits, so such a check must not pass."""
+    n = 10
+    force = _MockForce([(1.0, 1.0, 30, 50.0)] * n, [100] * n)
+    sim = _MockSimulation()
+    reporter = OPESConvergenceReporter(
+        force, criterion=criterion, check_interval=1, post_convergence_steps=0,
+        min_consecutive_passes=1, file=io.StringIO(), verbose=False)
+    for step in range(n):
+        sim.currentStep = step
+        reporter.report(sim, None)
+    assert not reporter.converged
+
+
+def test_merged_kernels_do_not_block_convergence():
+    """The table of a one-CV run stays at a few dozen merged kernels for ever."""
+    n = 10
+    force = _MockForce([(1.0, 1.0, 12, 50.0)] * n, range(6000, 6000 + n))
+    sim = _MockSimulation()
+    reporter = OPESConvergenceReporter(force, check_interval=1, post_convergence_steps=0,
+                                       file=io.StringIO(), verbose=False)
+    for step in range(n):
+        sim.currentStep = step
+        reporter.report(sim, None)
+    assert reporter.converged
+
+
+def test_min_deposits_gate():
+    n = 10
+    force = _MockForce([(1.0, 1.0, 30, 50.0)] * n, range(1, 1 + n))
+    sim = _MockSimulation()
+    reporter = OPESConvergenceReporter(force, check_interval=1, post_convergence_steps=0,
+                                       min_deposits=8, min_consecutive_passes=1,
+                                       file=io.StringIO(), verbose=False)
+    for step in range(n):
         sim.currentStep = step + 1
         reporter.report(sim, None)
-    assert reporter.converged, "neff_rate criterion should detect convergence"
+    assert reporter.converged_at_step == 8
 
 
 def test_reporter_force_converge():
@@ -446,8 +519,8 @@ def test_reporter_getOPESMetrics_runs_on_reference(platform):
     output = buf.getvalue()
     assert "rct=" in output
     # rct value must be finite
-    assert reporter._prev_signal is not None
-    assert math.isfinite(reporter._prev_signal)
+    assert reporter._prev_rct is not None
+    assert math.isfinite(reporter._prev_rct)
 
 
 def test_invalid_criterion_no_del_traceback(capsys):

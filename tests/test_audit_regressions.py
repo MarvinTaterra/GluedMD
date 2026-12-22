@@ -22,11 +22,8 @@ from ReplicaExchange import ReplicaExchange, exchange_log_acceptance
 
 
 @pytest.fixture
-def gpu():
-    try:
-        return mm.Platform.getPlatformByName("CUDA")
-    except Exception:
-        pytest.skip("CUDA runtime required")
+def gpu(platform):
+    return platform         # CUDA or OpenCL, see conftest.py
 
 
 # ---------------------------------------------------------------------------
@@ -45,7 +42,7 @@ def make_context(force, platform, other_force=None, integrator=None):
     if other_force is not None:
         system.addForce(other_force)
     system.addForce(force)
-    props = {"Precision": "double"} if platform.getName() == "CUDA" else {}
+    props = {"Precision": "double"} if platform.getName() in ("CUDA", "OpenCL") else {}
     ctx = mm.Context(system, integrator or mm.VerletIntegrator(1e-6), platform, props)
     set_x(ctx, 0.0)
     return ctx
@@ -146,6 +143,7 @@ def test_schedule_exact_and_persistent():
     pool._ordered = False
     pool._re_mode = "H-REUS"
     pool._re_interval = 75
+    pool._walkers = pool._entries = []
     now = [0]
     merges, exchanges = [], []
     pool._step_all = lambda n: now.__setitem__(0, now[0] + n)
@@ -285,7 +283,7 @@ def test_two_dimensional_metad_and_multithermal_roundtrip(gpu):
     f = glued.Force(temperature=300.0)
     x = f.add_position(0, 0)
     y = f.add_position(0, 1)
-    f.add_metad([x, y], [0.1, 0.2], 1, 1, grid_min=[0, 0], grid_max=[1, 1], bins=[2, 3])
+    f.add_metad([x, y], [0.1, 0.2], 1, 1, grid_min=[0, 0], grid_max=[1, 1], bins=[10, 5])
     u = f.add_energy_cv()
     kT = 2.4943387854
     f.addBias(gp.GluedForce.BIAS_OPES_MULTITHERMAL, [u], [kT, 1 / kT, 1 / 4.157231309], [1])
@@ -479,8 +477,12 @@ def test_box_expression_cannot_bypass_readonly_guard(gpu):
     cv = f.addCollectiveVariable(gp.GluedForce.CV_VOLUME, [], [])
     expr = f.add_expression("cv0", [cv])
     f.add_harmonic(expr, 1, 0)
+    periodic = mm.NonbondedForce()
+    periodic.setNonbondedMethod(periodic.CutoffPeriodic)
+    for _ in range(3):
+        periodic.addParticle(0, 1, 0)
     with pytest.raises(Exception, match="read-only"):
-        make_context(f, gpu)
+        make_context(f, gpu, other_force=periodic)
 
 
 def test_grid_clamping_force_matches_energy(gpu):
@@ -531,7 +533,7 @@ def test_grid_merge_preserves_unselected_bias_and_is_idempotent(gpu):
     for x in [0.0, 1.0]:
         f = glued.Force(temperature=300.0)
         cv = f.add_position(0, 0)
-        f.add_metad(cv, 0.1, 1, 1, grid_min=-2, grid_max=2, bins=20)
+        f.add_metad(cv, 0.1, 1, 1, grid_min=-2, grid_max=2, bins=40)
         f.add_abmd(cv, 1, 0)
         c = make_context(f, gpu)
         set_x(c, x)
