@@ -442,6 +442,9 @@ def test_bias_force_is_the_gradient(platform, bias):
     ctx.setVelocitiesToTemperature(300, 7)
     integrator.step(50)
     y = np.array(ctx.getState(getPositions=True).getPositions(asNumpy=True)._value)
+    if bias == "abmd":
+        # ABMD gives no force at the closest approach to its target, so move away from it.
+        y[3] += 0.05 * (y[3] - y[0]) / np.linalg.norm(y[3] - y[0])
     now = torsion(y)
     offset = 0.005 if bias == "opes_adaptive" else 0.05    # stay within the kernels
     for target in (PI - offset, -PI + offset):
