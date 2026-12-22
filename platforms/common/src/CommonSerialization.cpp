@@ -10,27 +10,32 @@ using namespace GluedPlugin;
 using namespace OpenMM;
 using namespace std;
 
-// Bias-state checkpoint, version 2 (native little-endian; all sections mandatory).
+// Bias-state checkpoint, version 3 (native little-endian; all sections mandatory).
 // The Python parser in python/MultiGPUManager.py mirrors this layout exactly.
 //
-//   char[4] 'GPUS', int32 version = 2
+//   char[4] 'GPUS', int32 version = 3
 //   uint64 configurationHash, int64 lastUpdateStep
 //   int32 numOpes; per bias (D = numCVs, K = numKernels):
-//       int32 K, double sumUprob, int32 numSamples, int32 depositCount
+//       int32 K, double sumUprob, int64 numSamples, int64 depositCount
 //       double sumWeights, double[2] {sumW, sumW2}
 //       double[D] runningMean, double[D] runningM2, double[D] sigma0
 //       double[K*D] centers, double[K*D] sigmas, double[K] logWeights
 //   int32 numAbmd;         per bias: double[D] rhoMin
-//   int32 numMetaD;        per bias: int32 numDeposited, double[G] grid
+//   int32 numMetaD;        per bias: int64 numDeposited, double[G] grid
 //   int32 numPBMetaD;      per bias: int32 numSubGrids, then per sub-grid as MetaD
 //   int32 numExternal, int32 numLinear, int32 numWall   (stateless: counts only)
-//   int32 numOpesExpanded; per bias: double logZ, int32 numUpdates
+//   int32 numOpesExpanded; per bias: double logZ, int64 numUpdates
 //   int32 numExtLag;       per bias: int32 initialized, double[D] s, double[D] p
 //   int32 numEds;          per bias: double[D] lambda, mean, ssd, accum; int32[D] count
 //   int32 numMaxEnt;       per bias: double[D] lambda
-//   int32 numMultithermal; per bias: int32 N, double[N] deltaF, double rct, double counter
+//   int32 numMultithermal; per bias: int32 N, double[N] deltaF, double rct, double counter,
+//                          double[6] observation (see multithermalUpdateDeltaF)
+//
+// Version 2 is still read. It stores numSamples, depositCount, numDeposited and numUpdates
+// as int32 and has no observation block.
 
-static const int32_t kCheckpointVersion = 2;
+static const int32_t kCheckpointVersion = 3;
+static const int32_t kOldestReadableVersion = 2;
 
 vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
     ContextSelector selector(cc_);
@@ -40,6 +45,7 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
         buf.insert(buf.end(), p, p + n);
     };
     auto writeInt = [&](int32_t v) { write(&v, 4); };
+    auto writeLong = [&](int64_t v) { write(&v, 8); };
     auto writeDouble = [&](double v) { write(&v, 8); };
 
     write("GPUS", 4);
@@ -51,8 +57,8 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
     writeInt((int32_t)opesBiases_.size());
     for (auto& o : opesBiases_) {
         int D = o.numCVsBias;
-        vector<int> numKernels(1), numSamples(1), depositCount(1);
-        vector<double> sumUprob(1), sumWeights(1), sumW(2), sigma0(D);
+        vector<int> numKernels(1);
+        vector<double> numSamples(1), depositCount(1), sumUprob(1), sumWeights(1), sumW(2), sigma0(D);
         o.numKernelsGPU.download(numKernels);
         o.nSamplesGPU.download(numSamples);
         o.stepCountGPU.download(depositCount);
@@ -71,8 +77,8 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
         }
         writeInt(nk);
         writeDouble(sumUprob[0]);
-        writeInt(numSamples[0]);
-        writeInt(depositCount[0]);
+        writeLong((int64_t)numSamples[0]);
+        writeLong((int64_t)depositCount[0]);
         writeDouble(sumWeights[0]);
         write(sumW.data(), 16);
         write(o.runningMean.data(), (size_t)D * 8);
@@ -92,7 +98,7 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
     writeInt((int32_t)metaDGridBiases_.size());
     for (auto& m : metaDGridBiases_) {
         m.grid.download(m.gridCPU);
-        writeInt(m.numDeposited);
+        writeLong(m.numDeposited);
         write(m.gridCPU.data(), (size_t)m.totalGridPoints * 8);
     }
 
@@ -101,7 +107,7 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
         writeInt((int32_t)pb.subGrids.size());
         for (auto& m : pb.subGrids) {
             m.grid.download(m.gridCPU);
-            writeInt(m.numDeposited);
+            writeLong(m.numDeposited);
             write(m.gridCPU.data(), (size_t)m.totalGridPoints * 8);
         }
     }
@@ -113,13 +119,12 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
 
     writeInt((int32_t)opesExpandedBiases_.size());
     for (auto& oe : opesExpandedBiases_) {
-        vector<double> logZ(1);
-        vector<int> numUpdates(1);
+        vector<double> logZ(1), numUpdates(1);
         oe.logZGPU.download(logZ);
         oe.numUpdatesGPU.download(numUpdates);
         oe.logZCPU = logZ[0];
         writeDouble(logZ[0]);
-        writeInt(numUpdates[0]);
+        writeLong((int64_t)numUpdates[0]);
     }
 
     writeInt((int32_t)extLagBiases_.size());
@@ -171,6 +176,9 @@ vector<char> CommonCalcGluedForceKernel::getBiasStateBytes() {
         write(mt.deltaF.data(), (size_t)N * 8);
         writeDouble(rct[0]);
         writeDouble(counter[0]);
+        vector<double> observation(MultithermalBias::kObservationSize);
+        mt.observationGPU.download(observation);
+        write(observation.data(), observation.size() * 8);
     }
     return buf;
 }
@@ -203,6 +211,14 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     };
     auto readInt = [&]() { int32_t v; read(&v, 4); return v; };
     auto readDouble = [&]() { double v; read(&v, 8); return v; };
+    int32_t version = 0;
+    auto readCounter = [&]() -> int64_t {       // int32 before version 3
+        if (version < 3)
+            return readInt();
+        int64_t v;
+        read(&v, 8);
+        return v;
+    };
     auto readCount = [&](const char* section, size_t expected) {
         int32_t n = readInt();
         if (n != (int32_t)expected)
@@ -219,9 +235,11 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     read(magic, 4);
     if (std::memcmp(magic, "GPUS", 4) != 0)
         fail("missing versioned header");
-    if (readInt() != kCheckpointVersion)
-        fail("unsupported version; only version " + to_string(kCheckpointVersion) +
-             " checkpoints can be restored (older ones lack the state needed to continue)");
+    version = readInt();
+    if (version < kOldestReadableVersion || version > kCheckpointVersion)
+        fail("unsupported version " + to_string(version) + "; this build reads versions " +
+             to_string(kOldestReadableVersion) + " to " + to_string(kCheckpointVersion) +
+             " (older ones lack the state needed to continue)");
     unsigned long long hash;
     read(&hash, 8);
     if (hash != configurationHash_)
@@ -237,10 +255,10 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
         int D = o.numCVsBias;
         int nk = readInt();
         if (nk < 0 || nk > o.maxKernels)
-            fail("OPES kernel count out of range");
+            fail("OPES kernel count is negative or exceeds max_kernels (increase max_kernels to load a larger checkpoint)");
         vector<double> sumUprob{readDouble()};
-        vector<int> numSamples{readInt()};
-        vector<int> depositCount{readInt()};
+        vector<double> numSamples{(double)readCounter()};
+        vector<double> depositCount{(double)readCounter()};
         vector<double> sumWeights{readDouble()};
         vector<double> sumW(2), sigma0(D);
         read(sumW.data(), 16);
@@ -270,7 +288,6 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
                 fail("nonpositive OPES kernel width");
 
         o.numKernels = nk;
-        o.nSamples = numSamples[0];
         o.logZCPU = sumUprob[0];
         o.numKernelsGPU.upload(vector<int>{nk});
         o.numAllocatedGPU.upload(vector<int>{nk});
@@ -292,13 +309,15 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     readCount("ABMD", abmdBiases_.size());
     for (auto& a : abmdBiases_) {
         read(a.rhoMinCPU.data(), (size_t)a.numCVsBias * 8);
+        requireFinite(a.rhoMinCPU, "ABMD minimum");
         a.rhoMin.upload(a.rhoMinCPU);
     }
 
     readCount("MetaD", metaDGridBiases_.size());
     for (auto& m : metaDGridBiases_) {
-        m.numDeposited = readInt();
+        m.numDeposited = readCounter();
         read(m.gridCPU.data(), (size_t)m.totalGridPoints * 8);
+        requireFinite(m.gridCPU, "MetaD grid value");
         m.grid.upload(m.gridCPU);
     }
 
@@ -306,8 +325,9 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     for (auto& pb : pbmetaDGridBiases_) {
         readCount("PBMetaD sub-grid", pb.subGrids.size());
         for (auto& m : pb.subGrids) {
-            m.numDeposited = readInt();
+            m.numDeposited = readCounter();
             read(m.gridCPU.data(), (size_t)m.totalGridPoints * 8);
+            requireFinite(m.gridCPU, "PBMetaD grid value");
             m.grid.upload(m.gridCPU);
         }
     }
@@ -319,9 +339,12 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     readCount("OPES_EXPANDED", opesExpandedBiases_.size());
     for (auto& oe : opesExpandedBiases_) {
         oe.logZCPU = readDouble();
-        int numUpdates = readInt();
+        double numUpdates = (double)readCounter();
+        requireFinite({oe.logZCPU}, "OPES_EXPANDED normalization");
+        if (numUpdates < 0)
+            fail("negative OPES_EXPANDED counter");
         oe.logZGPU.upload(vector<double>{oe.logZCPU});
-        oe.numUpdatesGPU.upload(vector<int>{numUpdates});
+        oe.numUpdatesGPU.upload(vector<double>{numUpdates});
     }
 
     readCount("extended-Lagrangian", extLagBiases_.size());
@@ -330,6 +353,8 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
         el.initialized = readInt() != 0;
         read(el.s.data(), (size_t)D * 8);
         read(el.p.data(), (size_t)D * 8);
+        requireFinite(el.s, "auxiliary coordinate");
+        requireFinite(el.p, "auxiliary momentum");
         el.sGPUArr.upload(el.s);
         el.pGPUArr.upload(el.p);
     }
@@ -345,6 +370,10 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
         read(accum.data(), (size_t)D * 8);
         for (int& c : count)
             c = readInt();
+        requireFinite(eds.lambda, "EDS coupling");
+        requireFinite(mean, "EDS mean");
+        requireFinite(ssd, "EDS variance");
+        requireFinite(accum, "EDS accumulator");
         eds.lambdaGPU.upload(eds.lambda);
         eds.meanGPU.upload(mean);
         eds.ssdGPU.upload(ssd);
@@ -355,6 +384,7 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
     readCount("MaxEnt", maxentBiases_.size());
     for (auto& mx : maxentBiases_) {
         read(mx.lambda.data(), mx.cvIndices.size() * 8);
+        requireFinite(mx.lambda, "MaxEnt multiplier");
         mx.lambdaGPU.upload(mx.lambda);
     }
 
@@ -370,6 +400,13 @@ void CommonCalcGluedForceKernel::loadBiasState(const vector<char>& bytes) {
         mt.deltaFGPU.upload(mt.deltaF);
         mt.rctGPU.upload(vector<double>{mt.rct});
         mt.counterGPU.upload(vector<double>{counter});
+        vector<double> observation(MultithermalBias::kObservationSize, 0.0);
+        if (version >= 3)
+            read(observation.data(), observation.size() * 8);
+        requireFinite(mt.deltaF, "multithermal free energy");
+        requireFinite({mt.rct, counter}, "multithermal state");
+        requireFinite(observation, "multithermal observation");
+        mt.observationGPU.upload(observation);
     }
 
     if (p != end)

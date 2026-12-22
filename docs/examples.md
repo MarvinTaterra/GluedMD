@@ -1,6 +1,6 @@
 # Examples
 
-These recipes assume an OpenMM `System`, `Topology`, and starting `positions` are already set up. All distances are in nm, angles in radians, energies in kJ/mol.
+These recipes assume you already have an OpenMM `System`, `Topology` and starting `positions`. Distances are in nm, angles in radians and energies in kJ/mol.
 
 ```python
 import openmm as mm
@@ -63,7 +63,7 @@ force.add_metad(
 force = glued.Force(pbc=True, temperature=300.0)
 phi = force.add_dihedral([4, 6, 8, 14])
 
-force.add_opes(phi, sigma=0.35, gamma=10.0, pace=500)
+opes = force.add_opes(phi, sigma=0.35, gamma=10.0, pace=500)   # returns the bias index
 
 system.addForce(force)
 simulation = app.Simulation(topology, system,
@@ -72,10 +72,45 @@ simulation = app.Simulation(topology, system,
 simulation.context.setPositions(positions)
 simulation.step(10_000_000)
 
-# Check convergence
-zed, rct, nker, neff = force.getOPESMetrics(simulation.context, 0)
+# Diagnostics for this bias (pass the index that add_opes returned)
+zed, rct, nker, neff = force.getOPESMetrics(simulation.context, opes)
 print(f"OPES: nker={nker:.0f}  neff={neff:.0f}  rct={rct:.3f} kJ/mol")
 ```
+
+---
+
+## OPES multithermal at constant pressure
+
+This run simulates at 300 K and covers 300 to 450 K. The barostat pressure enters the bias and reweighting.
+
+```python
+pressure = 1.0                                   # bar
+system.addForce(mm.MonteCarloBarostat(pressure, 300.0))
+
+force = glued.Force(pbc=True, temperature=300.0)
+force.add_multithermal(300.0, 450.0, n_temps=12, pace=500, pressure=pressure)
+system.addForce(force)
+
+simulation = app.Simulation(topology, system,
+                             mm.LangevinMiddleIntegrator(300, 1.0, 0.002),
+                             mm.Platform.getPlatformByName("CUDA"))
+simulation.context.setPositions(positions)
+simulation.step(200_000)                         # observation window, then a first estimate
+
+U, V, volume = [], [], []
+for _ in range(20_000):
+    simulation.step(500)
+    u, v = force.multithermal_uv(simulation.context)
+    U.append(u); V.append(v)
+    volume.append(simulation.context.getState().getPeriodicBoxVolume())
+
+for T in (300.0, 375.0, 450.0):
+    mean_volume, ess = glued.reweight_to_temperature(
+        U, V, 300.0, T, observable=volume, pressure=pressure, volume=volume)
+    print(f"{T:.0f} K: V = {mean_volume:.2f} nm³, {ess:.0f} effective samples")
+```
+
+A small effective sample size at a temperature means the run did not reach it. The range one replica covers shrinks with the square root of the number of atoms.
 
 ---
 
@@ -85,7 +120,7 @@ print(f"OPES: nker={nker:.0f}  neff={neff:.0f}  rct={rct:.3f} kJ/mol")
 # ── Save during a run ────────────────────────────────────────────────────────
 simulation.step(5_000_000)
 
-blob = force.getBiasState()
+blob = force.getBiasState(simulation.context)
 with open("metad_checkpoint.bin", "wb") as fh:
     fh.write(blob)
 
@@ -103,8 +138,9 @@ system2.addForce(force2)
 simulation2 = app.Simulation(topology, system2, integ, platform)
 simulation2.loadState("state.xml")
 
+# The bias state lives in the Context, so restore it after the Simulation exists.
 with open("metad_checkpoint.bin", "rb") as fh:
-    force2.setBiasState(fh.read())
+    force2.setBiasState(fh.read(), simulation2.context)
 
 simulation2.step(5_000_000)   # continues from where we left off
 ```
@@ -121,6 +157,7 @@ force.add_opes([phi, psi], sigma=0.05, gamma=10.0, pace=500)
 system.addForce(force)
 
 simulation = app.Simulation(topology, system, integ, platform)
+simulation.context.setPositions(positions)
 simulation.reporters.append(
     COLVARReporter('colvar.dat', 100, force, cvNames=['phi', 'psi'])
 )
@@ -149,14 +186,14 @@ simulation.reporters.append(
 from ReplicaExchange import ReplicaExchange
 
 kT      = glued.GluedForce.kTFromTemperature(300.0)
-targets = [-2.0, -1.0, 0.0, 1.0]   # window centres (rad)
+targets = [-1.8, -1.4, -1.0, -0.6]   # window centres (rad)
 replicas = []
 
 for i, target in enumerate(targets):
     sys_i = build_system()   # fresh copy of the OpenMM System each time
     f = glued.Force(pbc=True)
     cv = f.add_dihedral(PHI)
-    f.add_harmonic(cv, kappa=200.0, at=target, periodic=True)
+    f.add_harmonic(cv, kappa=30.0, at=target)   # kJ/mol/rad²
     sys_i.addForce(f)
     ctx = mm.Context(sys_i, mm.LangevinMiddleIntegrator(300, 1.0, 0.002),
                      mm.Platform.getPlatformByName("CUDA"))
@@ -171,6 +208,8 @@ for i in range(len(targets) - 1):
     print(f"  pair ({i},{i+1}): {re.pair_acceptance_rate(i, i+1):.1%}")
 ```
 
+Windows exchange only if they overlap: keep the spacing near `1.4·√(kT/κ)`, which gives an acceptance of about a third (see [ReplicaExchange](python_api.md#h-reus-example)).
+
 ---
 
 ## T-REMD
@@ -183,29 +222,26 @@ replicas = []
 
 for T in temperatures:
     sys_T = build_system()
-    f = glued.Force(pbc=True, group=1)   # group=1 isolates bias from MM energy
+    f = glued.Force(pbc=True)
     cv = f.add_dihedral(PHI)
-    f.add_abmd(cv, kappa=100.0, to=-1.5)   # optional — same bias at all T
+    f.add_abmd(cv, kappa=100.0, to=-1.5)   # optional bias, same definition at all T
     sys_T.addForce(f)
     ctx = mm.Context(sys_T, mm.LangevinMiddleIntegrator(T, 1.0, 0.002),
                      mm.Platform.getPlatformByName("CUDA"))
     ctx.setPositions(start_positions)
     replicas.append((ctx, f))
 
-re = ReplicaExchange(
-    replicas, mode="T-REMD",
-    temperatures=temperatures, bias_force_group=1, seed=99
-)
+re = ReplicaExchange(replicas, mode="T-REMD", temperatures=temperatures, seed=99)
 re.run(n_cycles=500, steps_per_cycle=1000)
 ```
+
+The exchange test uses each replica's complete potential energy, including the bias, so the bias needs no force group of its own. `run` steps the replicas one after another.
 
 ---
 
 ## Multi-walker Metadynamics
 
-Two walkers deposit into one MetaD bias. The pool merges their hills every
-`sync_interval` steps (here, after every deposit); step the walkers only through
-the pool.
+Two walkers deposit into one MetaD bias. The pool merges their hills every `sync_interval` steps (here, after every deposit); step the walkers only through the pool.
 
 ```python
 def make_walker(system):
@@ -233,7 +269,7 @@ pool.close()
 
 ## Applying a precomputed external bias
 
-Load a 1-D free energy profile (e.g., from a separate calculation) and apply it as a bias.
+Load a 1-D free-energy profile (for example from a separate calculation) and apply its negative as a bias to flatten it. The grid holds the bias energy itself: `+pmf` would make the wells twice as deep.
 
 ```python
 import numpy as np
@@ -252,8 +288,8 @@ n_bins  = len(pmf) - 1   # non-periodic: actualPoints = numBins + 1
 force.addBias(
     glued.GluedForce.BIAS_EXTERNAL,
     [phi],
-    [origin, maximum] + list(pmf),   # origin, max, then grid values
-    [n_bins, 0]                       # numBins, isPeriodic=False
+    [origin, maximum] + list(-pmf),   # origin, max, then grid values (kJ/mol)
+    [n_bins, 0]                        # numBins, isPeriodic=False
 )
 ```
 
@@ -261,7 +297,7 @@ force.addBias(
 
 ## Expression CV
 
-Combine existing CVs algebraically using the Lepton parser.
+Combine existing CVs algebraically with the Lepton parser.
 
 ```python
 force = glued.Force(pbc=True)
@@ -269,7 +305,7 @@ force = glued.Force(pbc=True)
 d_oh = force.add_distance([O, H])
 d_nh = force.add_distance([N, H])
 
-# Proton transfer coordinate: d(O-H) − d(N-H)
+# Proton transfer coordinate: d(O-H) - d(N-H)
 pt = force.add_expression("cv0 - cv1", [d_oh, d_nh])
 
 force.add_harmonic(pt, kappa=500.0, at=0.0)
@@ -302,7 +338,10 @@ for i in range(system2.getNumForces()):
         force2 = f
         break
 
-# Restore bias state separately (grid data is not in the XML)
+# Restore bias state separately (grid data is not in the XML). The state
+# lives in a Context, so create one from the deserialized System first.
+context2 = mm.Context(system2, mm.LangevinMiddleIntegrator(300, 1.0, 0.002),
+                      mm.Platform.getPlatformByName("CUDA"))
 with open("bias.bin", "rb") as fh:
-    force2.setBiasState(fh.read())
+    force2.setBiasState(fh.read(), context2)
 ```

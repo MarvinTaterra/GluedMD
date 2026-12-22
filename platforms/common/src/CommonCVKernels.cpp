@@ -1,11 +1,13 @@
 #include "CommonGluedKernels.h"
 #include "GluedForce.h"
 #include "openmm/common/ContextSelector.h"
+#include "openmm/common/CommonKernelUtilities.h"
 #include "openmm/common/ExpressionUtilities.h"
 #include "lepton/Parser.h"
 #include "lepton/ParsedExpression.h"
 #include <cmath>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +44,20 @@ extern const string kPCAKernelSrc;
 extern const string kErmsdKernelSrc;
 extern const string kPuckeringKernelSrc;
 extern const string kSecondaryStructureKernelSrc;
+extern const string kUnwrapKernelSrc;
+
+namespace {
+// Marks the cached GPU-space atom indices stale whenever OpenMM changes the atom
+// order. Registered on the ComputeContext, which owns and outlives it; the flag
+// is shared so the listener never touches a destroyed kernel object.
+class GluedAtomOrderListener : public ComputeContext::ReorderListener {
+public:
+    explicit GluedAtomOrderListener(std::shared_ptr<bool> dirty) : dirty_(std::move(dirty)) {}
+    void execute() override { *dirty_ = true; }
+private:
+    std::shared_ptr<bool> dirty_;
+};
+} // anonymous namespace
 
 // ---------------------------------------------------------------------------
 // Generate the propagation kernel source for an expression CV.
@@ -120,6 +136,16 @@ void CommonCalcGluedForceKernel::rebuildGpuAtomIndices() {
  for (int g = 0; g < N; g++) {
  int u = gpuToUser[g];
  if (u >= 0 && u < N) userToGpu[u] = g;
+ }
+
+ // Atoms mirrored into unwrappedPosq_: their GPU slots moved, so the cached
+ // cell offsets must be re-read as well.
+ if (!unwrapAtomsUser_.empty()) {
+ unwrapAtomsGpuHost_.resize(unwrapAtomsUser_.size());
+ for (size_t k = 0; k < unwrapAtomsUser_.size(); k++)
+ unwrapAtomsGpuHost_[k] = userToGpu[unwrapAtomsUser_[k]];
+ unwrapAtomsGPU_.upload(unwrapAtomsGpuHost_);
+ unwrapOffsetsDirty_ = true;
  }
 
  if (plan_.numDistanceCVs > 0) {
@@ -321,9 +347,102 @@ void CommonCalcGluedForceKernel::rebuildGpuAtomIndices() {
 // ---------------------------------------------------------------------------
 
 
+// ---------------------------------------------------------------------------
+// Periodic wrapping (see the member comment in CommonGluedKernels.h).
+// ---------------------------------------------------------------------------
+
+// Which position array the CV kernels read. Kernels that apply the minimum-image
+// convention to every interatomic vector (distance, angle, dihedral,
+// coordination, DRMSD, contact map, plane, projection) are insensitive to
+// wrapping when the force is periodic and keep reading posq, which has the best
+// single-precision resolution; with a non-periodic force they need unwrapped
+// coordinates like everything else.
+void CommonCalcGluedForceKernel::setCVPositionSource(bool unwrapped) {
+ int want = unwrapped ? 1 : 0;
+ if (cvPositionSource_ == want) return;
+ cvPositionSource_ = want;
+ ArrayInterface& posq = cc_.getPosq();
+ ArrayInterface& group = unwrapped ? static_cast<ArrayInterface&>(unwrappedPosq_) : posq;
+ ArrayInterface& pair = (unwrapped && !plan_.periodic) ? static_cast<ArrayInterface&>(unwrappedPosq_) : posq;
+ if (plan_.numDistanceCVs > 0)    distanceKernel_->setArg(0, pair);
+ if (plan_.numAngleCVs > 0)       angleKernel_->setArg(0, pair);
+ if (plan_.numDihedralCVs > 0)    dihedralKernel_->setArg(0, pair);
+ if (plan_.numCoordCVs > 0)       coordKernel_->setArg(0, pair);
+ if (plan_.numDRMSDCVs > 0)       drmsdKernel_->setArg(0, pair);
+ if (plan_.numContactMapCVs > 0)  contactMapKernel_->setArg(0, pair);
+ if (plan_.numPlaneCVs > 0)       planeKernel_->setArg(0, pair);
+ if (plan_.numProjectionCVs > 0)  projectionKernel_->setArg(0, pair);
+ if (plan_.numSecStrCVs > 0)      secStrKernel_->setArg(0, pair);
+ if (plan_.numCOMDistanceCVs > 0) comDistanceKernel_->setArg(0, group);
+ if (plan_.numGyrationCVs > 0)    gyrationKernel_->setArg(0, group);
+ if (plan_.numRMSDCVs > 0)        rmsdKernel_->setArg(0, group);
+ if (plan_.numPathCVs > 0)        pathKernel_->setArg(0, group);
+ if (plan_.numPositionCVs > 0)    positionKernel_->setArg(0, group);
+ if (plan_.numDipoleCVs > 0)      dipoleKernel_->setArg(0, group);
+ if (plan_.numPCACVs > 0)         pcaKernel_->setArg(0, group);
+ if (plan_.numPuckeringCVs > 0)   puckerKernel_->setArg(0, group);
+ if (plan_.numErmsdCVs > 0)       ermsdKernel_->setArg(0, group);
+ for (auto& pt : pytorchCVPlans_)
+ if (pt.extractKernel) pt.extractKernel->setArg(0, group);
+}
+
+ArrayInterface& CommonCalcGluedForceKernel::currentCVPositions() {
+ return (cvPositionSource_ == 1) ? static_cast<ArrayInterface&>(unwrappedPosq_) : cc_.getPosq();
+}
+
+// Called once per CV evaluation, after the GPU atom indices are current. Reads
+// the host-side cell offsets of the CV atoms (a few integers per atom, no
+// device transfer), re-uploads them only when they changed, and refreshes the
+// unwrapped mirror. While every offset is zero (non-periodic system, or nothing
+// wrapped yet) posq already is the unwrapped coordinate and no kernel runs.
+void CommonCalcGluedForceKernel::refreshUnwrappedPositions() {
+ if (unwrapAtomsUser_.empty() || !unwrapKernel_) {
+ setCVPositionSource(false);
+ return;
+ }
+ const vector<mm_int4>& offsets = cc_.getPosCellOffsets();
+ int nU = (int)unwrapAtomsGpuHost_.size();
+ bool changed = unwrapOffsetsDirty_;
+ bool anyNonzero = false;
+ for (int k = 0; k < nU; k++) {
+ const mm_int4& o = offsets[unwrapAtomsGpuHost_[k]];
+ int* cached = &unwrapOffsetsHost_[4*k];
+ if (cached[0] != o.x || cached[1] != o.y || cached[2] != o.z) {
+ cached[0] = o.x; cached[1] = o.y; cached[2] = o.z;
+ changed = true;
+ }
+ anyNonzero = anyNonzero || o.x != 0 || o.y != 0 || o.z != 0;
+ }
+ if (changed) {
+ unwrapOffsetsGPU_.upload(unwrapOffsetsHost_);
+ unwrapOffsetsDirty_ = false;
+ }
+ if (anyNonzero) {
+ // The box can change every step under a barostat, so always pass it.
+ setPeriodicBoxArgs(cc_, unwrapKernel_, 5);
+ unwrapKernel_->execute(nU);
+ }
+ setCVPositionSource(anyNonzero);
+}
+
 // Compile and bind all CV evaluation kernels.
 // Called from initialize() after buildPlan() has allocated the GPU arrays.
 void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
+ if (!reorderListenerInstalled_) {
+ cc_.addReorderListener(new GluedAtomOrderListener(atomOrderDirty_)); // cc_ takes ownership
+ reorderListenerInstalled_ = true;
+ }
+ if (!unwrapAtomsUser_.empty()) {
+ ComputeProgram unwrapProg = cc_.compileProgram(kUnwrapKernelSrc, {});
+ unwrapKernel_ = unwrapProg->createKernel("gluedUnwrapPositions");
+ unwrapKernel_->addArg(cc_.getPosq());                 // 0
+ unwrapKernel_->addArg(unwrapAtomsGPU_);               // 1
+ unwrapKernel_->addArg(unwrapOffsetsGPU_);             // 2
+ unwrapKernel_->addArg(unwrappedPosq_);                // 3
+ unwrapKernel_->addArg((int)unwrapAtomsUser_.size());  // 4
+ for (int a = 0; a < 5; a++) unwrapKernel_->addArg();  // 5-9: box (setPeriodicBoxArgs)
+ unwrapKernel_->addArg((int)0);                        // 10: spare
+ }
  // Distance CV kernel
  if (plan_.numDistanceCVs > 0) {
  ComputeProgram distProg = cc_.compileProgram(kDistanceKernelSrc, {});
@@ -402,8 +521,9 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  // Args 8-13: cvValues, jacobianAtomIdx, jacobianGrads*, jacobianCvIdx
  // Args 14-18: PBC (setPeriodicBoxArgs at 14)
  // Arg 19: periodic (setArg); arg 20: spare (8.5.1 fix)
+ groupThreads_ = min(128, cc_.getMaxThreadBlockSize());
  if (plan_.numCOMDistanceCVs > 0) {
- ComputeProgram comProg = cc_.compileProgram(kCOMDistanceKernelSrc, {});
+ ComputeProgram comProg = cc_.compileProgram(kCOMDistanceKernelSrc, {{"GROUP_THREADS", cc_.intToString(groupThreads_)}});
  comDistanceKernel_ = comProg->createKernel("cvCOMDistance");
  comDistanceKernel_->addArg(cc_.getPosq()); // 0
  comDistanceKernel_->addArg(plan_.comDistanceAtomOffsets); // 1
@@ -430,7 +550,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
 
  // Gyration (Rg) CV kernel — same arg layout as COM-distance
  if (plan_.numGyrationCVs > 0) {
- ComputeProgram rgProg = cc_.compileProgram(kGyrationKernelSrc, {});
+ ComputeProgram rgProg = cc_.compileProgram(kGyrationKernelSrc, {{"GROUP_THREADS", cc_.intToString(groupThreads_)}});
  gyrationKernel_ = rgProg->createKernel("cvGyration");
  gyrationKernel_->addArg(cc_.getPosq()); // 0
  gyrationKernel_->addArg(plan_.gyrationAtomOffsets); // 1
@@ -518,12 +638,12 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  rmsdKernel_->addArg(); // 19: spare (8.5.1 trailing-primitive fix)
  }
 
- // Coordination number CV kernel
+ // Coordination number CV kernels
  // Args 0-3: posq, atomOffsets, atoms, params
- // Args 4-6: numCVs, firstCVIndex, firstJacEntry
- // Args 7-12: cvValues, jacobianAtomIdx, jacobianGrads*, jacobianCvIdx
- // Args 13-17: PBC (setPeriodicBoxArgs at 13)
- // Arg 18: periodic (setArg); arg 19: spare (8.5.1 fix)
+ // Args 4-6: numEntries, firstCVIndex, firstJacEntry
+ // Args 7-13: entryCV, contactCounts, jacobianAtomIdx, jacobianGrads*, jacobianCvIdx
+ // Args 14-18: PBC (setPeriodicBoxArgs at 14)
+ // Arg 19: periodic (setArg); arg 20: spare (8.5.1 fix)
  if (plan_.numCoordCVs > 0) {
  ComputeProgram coordProg = cc_.compileProgram(kCoordinationKernelSrc, {});
  coordKernel_ = coordProg->createKernel("cvCoordination");
@@ -531,22 +651,30 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  coordKernel_->addArg(plan_.coordAtomOffsets); // 1
  coordKernel_->addArg(plan_.coordAtoms); // 2
  coordKernel_->addArg(plan_.coordParams); // 3
- coordKernel_->addArg(plan_.numCoordCVs); // 4
+ coordKernel_->addArg((int)coordUserAtoms_.size()); // 4
  coordKernel_->addArg(plan_.coordFirstCVIndex); // 5
  coordKernel_->addArg(plan_.coordFirstJacEntry); // 6
- coordKernel_->addArg(plan_.cvValues); // 7
- coordKernel_->addArg(plan_.jacobianAtomIdx); // 8
- coordKernel_->addArg(plan_.jacobianGradsX); // 9
- coordKernel_->addArg(plan_.jacobianGradsY); // 10
- coordKernel_->addArg(plan_.jacobianGradsZ); // 11
- coordKernel_->addArg(plan_.jacobianCvIdx); // 12
- coordKernel_->addArg(); // 13-17: PBC
+ coordKernel_->addArg(plan_.coordEntryCV); // 7
+ coordKernel_->addArg(plan_.coordContactCounts); // 8
+ coordKernel_->addArg(plan_.jacobianAtomIdx); // 9
+ coordKernel_->addArg(plan_.jacobianGradsX); // 10
+ coordKernel_->addArg(plan_.jacobianGradsY); // 11
+ coordKernel_->addArg(plan_.jacobianGradsZ); // 12
+ coordKernel_->addArg(plan_.jacobianCvIdx); // 13
+ coordKernel_->addArg(); // 14-18: PBC
  coordKernel_->addArg();
  coordKernel_->addArg();
  coordKernel_->addArg();
  coordKernel_->addArg();
- coordKernel_->addArg(); // 18: periodic (setArg in execute)
- coordKernel_->addArg(); // 19: spare (8.5.1 trailing-primitive fix)
+ coordKernel_->addArg(); // 19: periodic (setArg in execute)
+ coordKernel_->addArg(); // 20: spare (8.5.1 trailing-primitive fix)
+
+ coordSumKernel_ = coordProg->createKernel("cvCoordinationSum");
+ coordSumKernel_->addArg(plan_.coordAtomOffsets);
+ coordSumKernel_->addArg(plan_.coordContactCounts);
+ coordSumKernel_->addArg(plan_.numCoordCVs);
+ coordSumKernel_->addArg(plan_.coordFirstCVIndex);
+ coordSumKernel_->addArg(plan_.cvValues);
  }
 
  // Position CV kernel
@@ -642,7 +770,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  planeKernel_->addArg();
  planeKernel_->addArg();
  planeKernel_->addArg(); // 17: periodic (setArg in execute)
- planeKernel_->addArg(); // 18: spare (8.5.1 fix)
+ planeKernel_->addArg((int)0); // 18: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // Projection CV kernel
@@ -667,7 +795,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  projectionKernel_->addArg();
  projectionKernel_->addArg();
  projectionKernel_->addArg(); // 17: periodic (setArg in execute)
- projectionKernel_->addArg(); // 18: spare (8.5.1 fix)
+ projectionKernel_->addArg((int)0); // 18: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // +3.16: Volume/Cell combined kernel (always compiled when periodic)
@@ -685,7 +813,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  volumeCellKernel_->addArg();
  volumeCellKernel_->addArg();
  volumeCellKernel_->addArg();
- volumeCellKernel_->addArg(); // 11: spare (8.5.1 fix)
+ volumeCellKernel_->addArg((int)0); // 11: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // Dipole CV kernel
@@ -706,7 +834,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  dipoleKernel_->addArg(plan_.jacobianGradsY); // 11
  dipoleKernel_->addArg(plan_.jacobianGradsZ); // 12
  dipoleKernel_->addArg(plan_.jacobianCvIdx); // 13
- dipoleKernel_->addArg(); // 14: spare (8.5.1 fix)
+ dipoleKernel_->addArg((int)0); // 14: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // PCA CV kernel
@@ -727,28 +855,39 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  pcaKernel_->addArg(plan_.jacobianGradsY); // 11
  pcaKernel_->addArg(plan_.jacobianGradsZ); // 12
  pcaKernel_->addArg(plan_.jacobianCvIdx); // 13
- pcaKernel_->addArg(); // 14: spare (8.5.1 fix)
+ pcaKernel_->addArg((int)0); // 14: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // Secondary structure CV kernel
  if (plan_.numSecStrCVs > 0) {
  ComputeProgram ssProg = cc_.compileProgram(kSecondaryStructureKernelSrc, {});
  secStrKernel_ = ssProg->createKernel("cvSecondaryStructure");
- secStrKernel_->addArg(cc_.getPosq()); // 0
+ secStrKernel_->addArg(cc_.getPosq()); // 0 (re-pointed by setCVPositionSource)
  secStrKernel_->addArg(plan_.secStrAtoms); // 1
  secStrKernel_->addArg(plan_.secStrAtomOffsets); // 2
  secStrKernel_->addArg(plan_.secStrWindowOffsets); // 3
  secStrKernel_->addArg(plan_.secStrParams); // 4
- secStrKernel_->addArg(plan_.numSecStrCVs); // 5
- secStrKernel_->addArg(plan_.secStrFirstCVIndex); // 6
- secStrKernel_->addArg(plan_.secStrFirstJacEntry); // 7
- secStrKernel_->addArg(plan_.cvValues); // 8
- secStrKernel_->addArg(plan_.jacobianAtomIdx); // 9
- secStrKernel_->addArg(plan_.jacobianGradsX); // 10
- secStrKernel_->addArg(plan_.jacobianGradsY); // 11
- secStrKernel_->addArg(plan_.jacobianGradsZ); // 12
- secStrKernel_->addArg(plan_.jacobianCvIdx); // 13
- secStrKernel_->addArg(); // 14: spare (8.5.1 fix)
+ secStrKernel_->addArg(plan_.secStrWindowCV); // 5
+ secStrKernel_->addArg(plan_.secStrTotalWindows); // 6
+ secStrKernel_->addArg(plan_.secStrFirstCVIndex); // 7
+ secStrKernel_->addArg(plan_.secStrFirstJacEntry); // 8
+ secStrKernel_->addArg(plan_.secStrWindowVals); // 9
+ secStrKernel_->addArg(plan_.jacobianAtomIdx); // 10
+ secStrKernel_->addArg(plan_.jacobianGradsX); // 11
+ secStrKernel_->addArg(plan_.jacobianGradsY); // 12
+ secStrKernel_->addArg(plan_.jacobianGradsZ); // 13
+ secStrKernel_->addArg(plan_.jacobianCvIdx); // 14
+ for (int a = 0; a < 5; a++) secStrKernel_->addArg(); // 15-19: box (setPeriodicBoxArgs)
+ secStrKernel_->addArg(); // 20: periodic (setArg in evaluateCVs)
+ secStrKernel_->addArg(); // 21: spare (8.5.1 fix)
+
+ secStrSumKernel_ = ssProg->createKernel("cvSecondaryStructureSum");
+ secStrSumKernel_->addArg(plan_.secStrWindowVals); // 0
+ secStrSumKernel_->addArg(plan_.secStrWindowOffsets); // 1
+ secStrSumKernel_->addArg(plan_.numSecStrCVs); // 2
+ secStrSumKernel_->addArg(plan_.secStrFirstCVIndex); // 3
+ secStrSumKernel_->addArg(plan_.cvValues); // 4
+ secStrSumKernel_->addArg((int)0); // 5: spare
  }
 
  // Puckering CV kernel (Cremer-Pople ring puckering)
@@ -768,7 +907,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  puckerKernel_->addArg(plan_.jacobianGradsY); // 10
  puckerKernel_->addArg(plan_.jacobianGradsZ); // 11
  puckerKernel_->addArg(plan_.jacobianCvIdx); // 12
- puckerKernel_->addArg(); // 13: spare (8.5.1 alignment fix)
+ puckerKernel_->addArg((int)0); // 13: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // eRMSD CV kernel (Bottaro eRMSD for RNA)
@@ -792,7 +931,7 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  ermsdKernel_->addArg(plan_.jacobianGradsY); // 14
  ermsdKernel_->addArg(plan_.jacobianGradsZ); // 15
  ermsdKernel_->addArg(plan_.jacobianCvIdx); // 16
- ermsdKernel_->addArg(); // 17: spare (8.5.1 fix)
+ ermsdKernel_->addArg((int)0); // 17: spare; declared in the kernel, so OpenCL needs a value
  }
 
  // Expression CV eval and prop kernels
@@ -862,6 +1001,11 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  auto* module = new torch::jit::script::Module(
  torch::jit::load(modelPath, torch::kCPU));
  module->eval();
+ // Only d(output)/d(positions) is needed. Freezing the parameters keeps
+ // backward() from accumulating (and paying for) parameter gradients on
+ // every step; torch::jit::Module has no zero_grad() to clear them.
+ for (const auto& param : module->parameters())
+     param.set_requires_grad(false);
  pytorchCVPlans_[ptIdx].model = shared_ptr<void>(module,
  [](void* p) {
  delete static_cast<torch::jit::script::Module*>(p);
@@ -898,5 +1042,12 @@ void CommonCalcGluedForceKernel::compileCVKernels(const GluedForce& force) {
  pt.deinterleavKernel->addArg(); // 6: spare (8.5.1)
  }
  }
+#else
+ // Report a missing libtorch when the Context is created, not at the first
+ // force evaluation.
+ if (!pytorchCVPlans_.empty())
+ throw OpenMMException(
+ "GLUED: PyTorch CVs require the CUDA platform compiled with libtorch "
+ "(GLUED_HAS_TORCH). Rebuild GLUED with CUDA and libtorch available.");
 #endif
 }

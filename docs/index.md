@@ -1,19 +1,19 @@
 # GLUED
 
-**GLUED** is a GPU-resident enhanced sampling plugin for OpenMM. It provides PLUMED-style collective variables (CVs) and bias methods with CV evaluation, bias evaluation, and chain-rule force scatter running natively inside OpenMM's GPU kernel infrastructure, avoiding the per-step CPU↔GPU round-trip of the `openmm-plumed` plugin. The [architecture notes](architecture-notes.md) describe where host work remains (energy/Torch CVs, checkpoints, multi-walker synchronization) and the execution contracts.
+GLUED is an enhanced-sampling plugin for OpenMM that runs on the GPU. It provides PLUMED-style collective variables (CVs) and bias methods. CV evaluation, bias evaluation and chain-rule force scatter run inside OpenMM's GPU kernels, avoiding the per-step CPU-GPU round-trip of `openmm-plumed`. The [architecture notes](architecture-notes.md) describe where host work remains (energy and PyTorch CVs, checkpoints, multi-walker synchronisation) and how updates, checkpoints and multi-walker runs behave.
 
 ## Why GLUED?
 
-The standard `openmm-plumed` plugin works by: pulling positions from GPU → CPU, calling PLUMED, then pushing forces back to GPU every step. At GPU speeds this transfer can cost more time than the actual MD integration. GLUED reimplements the CV and bias layer directly as NVRTC-compiled GPU kernels so that positions never leave the device between steps.
+Every step, `openmm-plumed` copies positions from the GPU to the CPU, calls PLUMED and copies forces back to the GPU. At GPU speeds this transfer can take longer than the integration step itself. GLUED implements CVs and biases as GPU kernels that OpenMM compiles at run time, so positions never leave the device between steps.
 
 ## Feature overview
 
-| Category | What's implemented |
+| Category | Implemented |
 |---|---|
-| **Collective variables** | Distance, Angle, Dihedral, COM-Distance, Radius of Gyration, Coordination Number, RMSD, Distance-RMSD, Contact Map, Path (s/z), Position, Plane, Projection, Dipole, Volume, Cell, Ring Puckering, Secondary Structure, PCA, eRMSD, Expression (algebraic), PyTorch (TorchScript ML) |
-| **Bias methods** | Harmonic restraint, Moving restraint, Well-tempered MetaD, PBMetaD, OPES, OPES-Expanded, External grid, ABMD, Linear coupling, Upper/Lower walls, Extended-Lagrangian (AFED), EDS, MaxEnt |
-| **Utilities** | COLVAR file reporter, Bias state checkpoint/restore, Replica exchange (H-REUS and T-REMD), Multi-walker MetaD/OPES |
-| **Multi-GPU** | Single system across GPUs (OpenMM native), N replicas one-per-GPU, N walkers across G GPUs sharing one bias through merged (MetaD) or ordered (OPES) state transfer |
+| **Collective variables** | Distance, angle, dihedral, centre-of-mass distance, radius of gyration, coordination number, RMSD, distance-RMSD, contact map, path (s/z), position, plane, projection, dipole, volume, cell, ring puckering, secondary structure, PCA, eRMSD, potential energy, expression (algebraic), PyTorch (TorchScript ML) |
+| **Bias methods** | Harmonic restraint, moving restraint, well-tempered MetaD, PBMetaD, OPES, OPES-expanded (fixed weights), OPES multithermal, external grid, ABMD, linear coupling, upper and lower walls, extended-Lagrangian coupling, EDS, MaxEnt |
+| **Utilities** | COLVAR file reporter, bias state checkpoint and restore, replica exchange (H-REUS and T-REMD), multi-walker MetaD and OPES |
+| **Multi-GPU** | Single system across GPUs (built into OpenMM), N replicas one per GPU, N walkers across G GPUs sharing one bias through merged (MetaD) or ordered (OPES) state transfer |
 | **Platforms** | CUDA and OpenCL numerical kernels; Reference empty-force smoke stub. No HIP backend. |
 
 ## Quick start
@@ -38,6 +38,7 @@ system.addForce(force)
 integ = mm.LangevinMiddleIntegrator(300, 1.0, 0.002)
 simulation = app.Simulation(topology, system, integ,
                              mm.Platform.getPlatformByName("CUDA"))
+simulation.context.setPositions(positions)
 
 # 5. Log CVs to a COLVAR file
 from COLVARReporter import COLVARReporter
@@ -48,15 +49,14 @@ simulation.reporters.append(
 simulation.step(5_000_000)
 ```
 
-The `glued` module is a thin wrapper around `gluedplugin.GluedForce`; the raw `gluedplugin` API remains fully available for advanced use.
+`glued` wraps `gluedplugin.GluedForce`; the low-level `gluedplugin` API remains available for advanced use.
 
 ## Documentation
 
-- [Installation](installation.md) — build from source (WSL2 / Linux)
-- [Collective Variables](collective_variables.md) — all 22 CV types with parameter tables
-- [Bias Methods](bias_methods.md) — all 14 bias types with parameter tables
-- [Python API Reference](python_api.md) — `glued.Force`, `GluedForce`, `COLVARReporter`, `ReplicaExchange`, `MultiGPUManager`
-- [Examples](examples.md) — practical recipes for MetaD, OPES, REUS, checkpointing, multi-walker
-- [Multi-GPU Guide](multi_gpu.md) — all three multi-GPU scenarios with code examples
-- [Developer Guide](developer_guide.md) — code architecture, adding new CVs and biases
-- [Architecture Notes](architecture-notes.md) — OpenMM internals GLUED builds on, and the execution, checkpoint and multi-walker contracts
+- [Installation](installation.md): build from source (Linux / WSL2, Windows, macOS)
+- [Collective variables](collective_variables.md): all 23 CV types with parameter tables
+- [Bias methods](bias_methods.md): all 15 bias types with parameter tables
+- [Python API reference](python_api.md): `glued.Force`, `GluedForce`, `OPESConvergenceReporter`, `COLVARReporter`, `ReplicaExchange`
+- [Examples](examples.md): recipes for MetaD, OPES, REUS, checkpointing and multi-walker runs
+- [Multi-GPU guide](multi_gpu.md): all three multi-GPU scenarios with code examples
+- [Architecture notes](architecture-notes.md): OpenMM internals that GLUED builds on, and how updates, checkpoints and multi-walker runs work

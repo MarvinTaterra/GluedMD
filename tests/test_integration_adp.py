@@ -1,14 +1,14 @@
-"""Integration tests for all implemented CVs and biases on alanine dipeptide (ACE-ALA-NME).
+"""Integration tests for all implemented CVs and biases on solvated ACE-ALA-ALA-NME.
 
-System: CHARMM-GUI ADP in 29 Å cubic TIP3P box, CHARMM36m force field.
+System: see peptide_system.py (29 Å TIP3P box, PME, constrained bonds to hydrogen).
 Each test builds a fresh GluedForce, attaches it to a deserialized copy of
-the base CHARMM36m system, and evaluates one force computation — confirming that
+the base system, and evaluates one force computation — confirming that
 every kernel path is exercised on a real, solvated MD system without crashing.
 
 CV tests  verify the CV value is in a physically reasonable range.
 Bias tests verify the potential energy is finite and non-NaN.
 
-Atom indices (0-based, from step3_input.pdb):
+Atom indices (0-based) and CHARMM names:
   0  CAY  (ACE methyl C)       4  CY  (ACE carbonyl C) — phi atom 1
   5  OY   (ACE carbonyl O)     6  N   (ALA1 backbone N) — phi / psi
   8  CA   (ALA1 Cα)           14  C   (ALA1 backbone C) — phi / psi
@@ -19,57 +19,18 @@ Atom indices (0-based, from step3_input.pdb):
 Phi (φ): CY(4)–N(6)–CA(8)–C(14)
 Psi (ψ): N(6)–CA(8)–C(14)–N(16)
 """
-import os, sys, math
+import math
+import pytest
 import openmm as mm
 from openmm.unit import *
 import gluedplugin as gp
+import gpu_platform
+import peptide_system
 
-# ── Locate CHARMM-GUI openmm directory ────────────────────────────────────
-_REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_ADP  = os.path.join(_REPO, "adp", "charmm-gui-7782503285", "openmm")
+# ── System setup ──────────────────────────────────────────────────────────────
+_SYS_XML, _START = peptide_system.load()
 
-if not os.path.isdir(_ADP):
-    print(f"SKIP: ADP CHARMM-GUI directory not found: {_ADP}")
-    import pytest
-    pytest.skip("Optional CHARMM-GUI ADP dataset is unavailable", allow_module_level=True)
-
-# ── Import CHARMM-GUI utilities ────────────────────────────────────────────
-sys.path.insert(0, _ADP)
-_prev_cwd = os.getcwd()
-os.chdir(_ADP)   # needed so toppar.str relative paths resolve
-
-from omm_readparams import read_top, read_crd, read_params, read_box
-from omm_vfswitch   import vfswitch
-
-print("Building ADP system (CHARMM36m) …", flush=True)
-
-_top    = read_top("step3_input.psf")
-_crd    = read_crd("step3_input.crd")
-_params = read_params("toppar.str")
-_top    = read_box(_top, "sysinfo.dat")
-
-_nbopts = dict(
-    nonbondedMethod     = mm.app.PME,
-    nonbondedCutoff     = 1.2 * nanometers,
-    constraints         = mm.app.HBonds,
-    ewaldErrorTolerance = 0.0005,
-)
-_base_sys = _top.createSystem(_params, **_nbopts)
-_base_sys = vfswitch(_base_sys, _top, type("_I", (), {"r_on": 1.0, "r_off": 1.2})())
-_SYS_XML  = mm.XmlSerializer.serialize(_base_sys)
-
-os.chdir(_prev_cwd)
-
-# ── Platform (CUDA > OpenCL > CPU) ────────────────────────────────────────
-def _platform():
-    for name in ("CUDA", "OpenCL", "CPU"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            continue
-    raise RuntimeError("no OpenMM platform found")
-
-_PLAT = _platform()
+_PLAT = gpu_platform.require()
 print(f"Platform: {_PLAT.getName()}", flush=True)
 
 # ── Brief minimization from CRD positions ─────────────────────────────────
@@ -77,7 +38,7 @@ print("Minimizing (500 steps) …", flush=True)
 _sys_min = mm.XmlSerializer.deserialize(_SYS_XML)
 _integ   = mm.LangevinIntegrator(300 * kelvin, 1 / picosecond, 0.001 * picoseconds)
 _ctx_min = mm.Context(_sys_min, _integ, _PLAT)
-_ctx_min.setPositions(_crd.positions)
+_ctx_min.setPositions(_START)
 mm.LocalEnergyMinimizer.minimize(_ctx_min, tolerance=100.0, maxIterations=500)
 _state0  = _ctx_min.getState(getPositions=True)
 _MIN_POS = _state0.getPositions(asNumpy=True).value_in_unit(nanometers)  # raw nm floats
@@ -376,22 +337,35 @@ def test_bias_harmonic():
     print(f"  bias_harmonic:         E = {E:.4f} kJ/mol  ✓")
 
 
-def test_bias_upper_wall():
-    """Upper wall on phi (at = π/2): total E finite."""
-    f = _phi_force(gp.GluedForce.BIAS_UPPER_WALL,
-                   [100.0, math.pi/2, 0.0, 2.0])  # kappa, at, eps, n
+def _phi_at_start():
+    f = gp.GluedForce(); f.setUsesPeriodicBoundaryConditions(True)
+    _add_cv(f, gp.GluedForce.CV_DIHEDRAL, PHI, [])
+    return _cv(_make_ctx(f), f)[0]
+
+
+def _wall_energy(bias_type, at):
+    f = _phi_force(bias_type, [at, 100.0, 0.0, 2.0])      # at, kappa, eps, n
     ctx = _make_ctx(f)
-    E = _E(ctx)
-    print(f"  bias_upper_wall:       E = {E:.4f} kJ/mol  ✓")
+    _E(ctx)
+    return f.getLastBias(ctx)
+
+
+def test_bias_upper_wall():
+    """Upper wall on phi: kappa (phi - at)^2 above the threshold, zero below it."""
+    phi = _phi_at_start()
+    E = _wall_energy(gp.GluedForce.BIAS_UPPER_WALL, phi - 0.3)
+    assert abs(E - 100.0 * 0.3**2) < 1e-2, E
+    assert _wall_energy(gp.GluedForce.BIAS_UPPER_WALL, phi + 0.3) == 0.0
+    print(f"  bias_upper_wall:       V = {E:.4f} kJ/mol  ✓")
 
 
 def test_bias_lower_wall():
-    """Lower wall on phi (at = -π/2): total E finite."""
-    f = _phi_force(gp.GluedForce.BIAS_LOWER_WALL,
-                   [100.0, -math.pi/2, 0.0, 2.0])  # kappa, at, eps, n
-    ctx = _make_ctx(f)
-    E = _E(ctx)
-    print(f"  bias_lower_wall:       E = {E:.4f} kJ/mol  ✓")
+    """Lower wall on phi: kappa (at - phi)^2 below the threshold, zero above it."""
+    phi = _phi_at_start()
+    E = _wall_energy(gp.GluedForce.BIAS_LOWER_WALL, phi + 0.3)
+    assert abs(E - 100.0 * 0.3**2) < 1e-2, E
+    assert _wall_energy(gp.GluedForce.BIAS_LOWER_WALL, phi - 0.3) == 0.0
+    print(f"  bias_lower_wall:       V = {E:.4f} kJ/mol  ✓")
 
 
 def test_bias_linear():

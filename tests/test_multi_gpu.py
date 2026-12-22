@@ -16,6 +16,7 @@ Scenario C tests: MultiWalkerPool — walkers per GPU, cross-GPU bias merge.
 
 import sys
 import os
+import functools
 import math
 import struct
 import pytest
@@ -37,11 +38,16 @@ except ImportError as e:
 # Platform helpers
 # ---------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=None)
 def _cuda_available() -> bool:
-    for i in range(mm.Platform.getNumPlatforms()):
-        if mm.Platform.getPlatform(i).getName() == "CUDA":
-            return True
-    return False
+    """Whether a CUDA Context can be created; the platform may be installed without a GPU."""
+    system = mm.System()
+    system.addParticle(1.0)
+    try:
+        mm.Context(system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("CUDA"))
+    except mm.OpenMMException:
+        return False
+    return True
 
 
 def _cuda_device_count() -> int:
@@ -159,7 +165,7 @@ def test_scenario_b_build_replicas():
         cv = f.addCollectiveVariable(gsp.GluedForce.CV_DISTANCE, [0, 1], [])
         # Harmonic restraint at target (converted to positive: distance always ≥0)
         at = abs(target) + 0.1
-        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [at, 200.0], [])
+        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [200.0, at], [])
         sys_.addForce(f)
         props = MultiGPUManager.cuda_properties(device_idx)
         integ = mm.LangevinIntegrator(300, 1.0, 0.002)
@@ -197,7 +203,7 @@ def test_scenario_b_with_replica_exchange():
         f = gsp.GluedForce()
         f.setUsesPeriodicBoundaryConditions(False)
         cv = f.addCollectiveVariable(gsp.GluedForce.CV_DISTANCE, [0, 1], [])
-        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [target, 200.0], [])
+        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [200.0, target], [])
         sys_.addForce(f)
         props = MultiGPUManager.cuda_properties(device_idx)
         integ = mm.LangevinIntegrator(300, 1.0, 0.002)
@@ -430,7 +436,7 @@ def test_scenario_c_with_hremd_between_groups():
         f = gsp.GluedForce()
         f.setUsesPeriodicBoundaryConditions(False)
         cv = f.addCollectiveVariable(gsp.GluedForce.CV_DISTANCE, [0, 1], [])
-        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [target, 200.0], [])
+        f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [200.0, target], [])
         sys_.addForce(f)
         ctx, _ = _make_ctx(sys_, 0)
         ctx.setPositions([[0.0, 0.0, 0.0], [target, 0.0, 0.0]])
@@ -585,7 +591,7 @@ def test_scenario_c_multi_walker_with_re_single_gpu():
                       [0.5, 0.05, 5.0, kT, 0.1, 0.8],
                       [10, 50, 0])
             # Bias 1: Harmonic restraint (window for RE; NOT shared)
-            f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [target, 100.0], [])
+            f.addBias(gsp.GluedForce.BIAS_HARMONIC, [cv], [100.0, target], [])
             sys_.addForce(f)
             ctx, _ = _make_ctx(sys_, 0)
             ctx.setPositions([[0.0, 0.0, 0.0], [target, 0.0, 0.0]])

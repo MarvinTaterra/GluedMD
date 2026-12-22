@@ -2,8 +2,7 @@
 test_multiwalker.py — two walkers sharing one bias through MultiWalkerPool.
 
 MetaD walkers merge grid increments every sync_interval steps; OPES walkers
-advance through one ordered shared history. This test only runs on the CUDA
-platform.
+advance through one ordered shared history. Needs CUDA or OpenCL.
 """
 
 import sys
@@ -18,17 +17,10 @@ try:
     import openmm as mm
     import openmm.unit as unit
     import gluedplugin as gsp
+    import gpu_platform
     from MultiGPUManager import MultiWalkerPool
 except ImportError as e:
     pytest.skip(f"Required modules not available: {e}", allow_module_level=True)
-
-
-def has_cuda():
-    """Return True if CUDA platform is available."""
-    for i in range(mm.Platform.getNumPlatforms()):
-        if mm.Platform.getPlatform(i).getName() == "CUDA":
-            return True
-    return False
 
 
 def make_simple_system_and_force(n_atoms=2):
@@ -42,10 +34,10 @@ def make_simple_system_and_force(n_atoms=2):
     return sys, force
 
 
-def make_context(system, force, platform_name="CUDA"):
+def make_context(system, force):
     """Create an OpenMM Context with the given force on the given platform."""
     integrator = mm.LangevinIntegrator(300, 1.0, 0.002)
-    platform = mm.Platform.getPlatformByName(platform_name)
+    platform = gpu_platform.find()
     ctx = mm.Context(system, integrator, platform)
     return ctx, integrator
 
@@ -59,7 +51,7 @@ def set_positions_distance(ctx, d=0.3):
 # MetaD multiwalker tests
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not has_cuda(), reason="CUDA platform not available")
+@pytest.mark.skipif(gpu_platform.find() is None, reason=gpu_platform.REASON)
 def test_metad_multiwalker_shared_deposition():
     """
     Two MetaD walkers share the same grid. After N steps from both walkers,
@@ -134,7 +126,7 @@ def test_metad_multiwalker_shared_deposition():
 # OPES multiwalker tests
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skipif(not has_cuda(), reason="CUDA platform not available")
+@pytest.mark.skipif(gpu_platform.find() is None, reason=gpu_platform.REASON)
 def test_opes_multiwalker_kernel_count():
     """
     With two walkers sharing OPES kernel lists, the committed kernel count
@@ -209,7 +201,7 @@ def test_opes_multiwalker_kernel_count():
     )
 
 
-@pytest.mark.skipif(not has_cuda(), reason="CUDA platform not available")
+@pytest.mark.skipif(gpu_platform.find() is None, reason=gpu_platform.REASON)
 def test_metad_single_walker_unaffected():
     """
     Sanity check: a single walker with no multiwalker setup still works normally.
@@ -239,7 +231,7 @@ def test_metad_single_walker_unaffected():
     assert math.isfinite(energy_after), "MetaD energy should be finite after 20 steps"
 
 
-@pytest.mark.skipif(not has_cuda(), reason="CUDA platform not available")
+@pytest.mark.skipif(gpu_platform.find() is None, reason=gpu_platform.REASON)
 def test_metad_multiwalker_secondary_reads_shared_grid():
     """
     After the walkers deposit and merge, both must see the same grid.
@@ -301,8 +293,8 @@ if __name__ == "__main__":
         test_opes_multiwalker_kernel_count,
     ]
 
-    if not has_cuda():
-        print("CUDA platform not available — skipping all multiwalker tests.")
+    if gpu_platform.find() is None:
+        print("Neither CUDA nor OpenCL available — skipping all multiwalker tests.")
         sys.exit(0)
 
     passed = 0

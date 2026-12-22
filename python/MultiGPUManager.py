@@ -1,20 +1,20 @@
 """
-MultiGPUManager — GLUED multi-GPU scenarios.
+MultiGPUManager: GLUED multi-GPU scenarios.
 
 Three supported patterns:
 
   A. Single system across multiple GPUs (OpenMM built-in distribution)
        platform, props = MultiGPUManager.multi_device_platform(devices=[0, 1])
        ctx = mm.Context(system, integrator, platform, props)
-     OpenMM natively distributes non-bonded work across the listed devices.
-     Our custom force runs on the primary context — no additional changes needed.
+     OpenMM distributes non-bonded work across the listed devices.
+     GluedForce runs on the primary context with no additional changes.
 
-  B. One system per GPU — Replica Exchange (H-REUS / T-REMD)
+  B. One system per GPU: Replica Exchange (H-REUS / T-REMD)
        replicas = MultiGPUManager.build_replicas(factories, devices=[0, 1, 2, 3])
        re = ReplicaExchange(replicas, mode="H-REUS", kT=kT)
        re.run(n_cycles=500, steps_per_cycle=500)
      MultiGPUManager.build_replicas() passes DeviceIndex to each factory so each
-     context lands on the requested device without further intervention.
+     context runs on its assigned device.
 
   C. Multiple walkers sharing one bias, across one or more GPUs
        pool = MultiWalkerPool(
@@ -24,16 +24,16 @@ Three supported patterns:
            sync_interval=50, # steps between bias-state merges
        )
        pool.run(n_steps=100_000)
-     See MultiWalkerPool for how the shared bias is kept consistent.
+     See MultiWalkerPool for how the shared bias stays consistent.
 
 Requirements
 ------------
 - openmm >= 8.0
-- gluedplugin (this repo, CUDA platform build)
+- gluedplugin (this repo) built for CUDA; MultiWalkerPool also runs on OpenCL
 - numpy (for the grid merge)
 """
 
-import math
+import operator
 import random
 import struct
 from collections import defaultdict
@@ -41,9 +41,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Tuple
 
 import openmm as mm
-import openmm.unit as unit
 
-from ReplicaExchange import exchange_log_acceptance
+from ReplicaExchange import attempt_exchange, exchange_betas
 
 # Bias type codes (GluedForce::BiasType). Spelled out so the parser only needs
 # an object with getNumBiases()/getBiasParameters(), not the compiled plugin.
@@ -61,30 +60,35 @@ _BIAS_OPES_MULTITHERMAL = 15
 # ---------------------------------------------------------------------------
 # BiasStateMerger — parse / merge / repack getBiasState() blobs
 #
-# Binary layout (little-endian, version 2; mirrors CommonSerialization.cpp):
+# Binary layout (little-endian, version 3; mirrors CommonSerialization.cpp):
 #   char[4] 'GPUS', int32 version
 #   uint64 configurationHash, int64 lastUpdateStep
 #   int32 n_opes; per OPES bias (D = numCVs, K = numKernels):
-#     int32 K, double sumUprob, int32 numSamples, int32 depositCount
+#     int32 K, double sumUprob, int64 numSamples, int64 depositCount
 #     double sumWeights, double[2] sumW
 #     double[D] runningMean, double[D] runningM2, double[D] sigma0
 #     double[K*D] centers, double[K*D] sigmas, double[K] logWeights
 #   int32 n_abmd;          per bias: double[D] rhoMin
-#   int32 n_metad;         per bias: int32 numDeposited, double[G] grid
+#   int32 n_metad;         per bias: int64 numDeposited, double[G] grid
 #   int32 n_pbmetad;       per bias: int32 n_subgrids, then per sub-grid as MetaD
 #   int32 n_external, int32 n_linear, int32 n_wall   (stateless, counts only)
-#   int32 n_opes_expanded; per bias: double logZ, int32 numUpdates
+#   int32 n_opes_expanded; per bias: double logZ, int64 numUpdates
 #   int32 n_ext_lagrangian; per bias: int32 initialized, double[D] s, double[D] p
 #   int32 n_eds;           per bias: double[D] lambda, mean, ssd, accum; int32[D] count
 #   int32 n_maxent;        per bias: double[D] lambda
-#   int32 n_multithermal;  per bias: int32 N, double[N] deltaF, double rct, double counter
+#   int32 n_multithermal;  per bias: int32 N, double[N] deltaF, double rct, double counter,
+#                                    double[6] observation
+#
+# Version 2 (int32 counters, no observation block) is read and converted.
 # ---------------------------------------------------------------------------
 
 class BiasStateMerger:
     """Parse, repack and merge ``getBiasState()`` checkpoints.
 
     ``parse`` returns a dict with one list per bias section (see the layout
-    above); ``pack`` is its exact inverse. Grid entries are ``(numDeposited,
+    above) and ``pack`` turns it back into bytes, always in the current version
+    3: for a version-3 blob it is the exact inverse of ``parse``, a version-2
+    blob comes out converted. Grid entries are ``(numDeposited,
     grid_bytes)`` tuples, PBMetaD entries are lists of those, and OPES entries
     keep every field of the section so a walker's complete state can be moved
     between Contexts.
@@ -93,6 +97,9 @@ class BiasStateMerger:
     in the merged blob is copied from the first input; grids are the only
     state for which a sum is meaningful.
     """
+
+    VERSION = 3
+    _OBSERVATION_BYTES = 6 * 8
 
     @staticmethod
     def parse(blob: bytes, force) -> dict:
@@ -131,8 +138,9 @@ class BiasStateMerger:
             raise ValueError("missing bias-state header")
         pos = 4
         version = read_i32()
-        if version != 2:
+        if version not in (2, BiasStateMerger.VERSION):
             raise ValueError(f"unsupported bias-state version {version}")
+        counter = "i" if version == 2 else "q"
         config_hash = read("<Q")[0]
         last_update = read("<q")[0]
 
@@ -155,14 +163,14 @@ class BiasStateMerger:
                 dims[btype].append(D)
 
         def grid(points):
-            return (read_i32(), read_bytes(points * 8))
+            return (read("<" + counter)[0], read_bytes(points * 8))
 
         read_count("OPES", len(dims[_BIAS_OPES]))
         opes = []
         for D in dims[_BIAS_OPES]:
             K = read_i32()
             sum_uprob = read("<d")[0]
-            num_samples, deposit_count = read("<ii")
+            num_samples, deposit_count = read("<" + 2 * counter)
             sum_weights = read("<d")[0]
             sum_w = read_bytes(16)
             running_mean = read_bytes(D * 8)
@@ -189,7 +197,7 @@ class BiasStateMerger:
         n_external, n_linear, n_wall = read("<iii")
 
         read_count("OPES_EXPANDED", len(dims[_BIAS_OPES_EXPANDED]))
-        opes_expanded = [read("<di") for _ in dims[_BIAS_OPES_EXPANDED]]
+        opes_expanded = [read("<d" + counter) for _ in dims[_BIAS_OPES_EXPANDED]]
 
         read_count("EXT_LAGRANGIAN", len(dims[_BIAS_EXT_LAGRANGIAN]))
         ext_lag = [(read_i32(), read_bytes(D * 8), read_bytes(D * 8))
@@ -207,12 +215,15 @@ class BiasStateMerger:
         multithermal = []
         for _ in dims[_BIAS_OPES_MULTITHERMAL]:
             n_states = read_i32()
-            multithermal.append((read_bytes(n_states * 8), *read("<dd")))
+            multithermal.append((
+                read_bytes(n_states * 8), *read("<dd"),
+                bytes(BiasStateMerger._OBSERVATION_BYTES) if version == 2
+                else read_bytes(BiasStateMerger._OBSERVATION_BYTES)))
         if pos != len(blob):
             raise ValueError("unexpected trailing bytes in bias-state blob")
 
         return dict(
-            version=version, config_hash=config_hash, last_update=last_update,
+            version=BiasStateMerger.VERSION, config_hash=config_hash, last_update=last_update,
             opes=opes, abmd=abmd, metad=metad, pbmetad=pbmetad,
             n_external=n_external, n_linear=n_linear, n_wall=n_wall,
             opes_expanded=opes_expanded, ext_lag=ext_lag, eds=eds, maxent=maxent,
@@ -220,21 +231,21 @@ class BiasStateMerger:
 
     @staticmethod
     def pack(state: dict) -> bytes:
-        """Inverse of :meth:`parse`."""
+        """Inverse of :meth:`parse` (writes version 3)."""
         buf = bytearray(b"GPUS")
-        buf += struct.pack("<iQq", state["version"], state["config_hash"], state["last_update"])
+        buf += struct.pack("<iQq", BiasStateMerger.VERSION, state["config_hash"], state["last_update"])
 
         def i32(v):
             buf.extend(struct.pack("<i", v))
 
         def grid(entry):
-            i32(entry[0])
+            buf.extend(struct.pack("<q", entry[0]))
             buf.extend(entry[1])
 
         i32(len(state["opes"]))
         for (K, sum_uprob, num_samples, deposit_count, sum_weights, sum_w, running_mean,
              running_m2, sigma0, centers, sigmas, log_weights) in state["opes"]:
-            buf += struct.pack("<idiid", K, sum_uprob, num_samples, deposit_count, sum_weights)
+            buf += struct.pack("<idqqd", K, sum_uprob, num_samples, deposit_count, sum_weights)
             for section in (sum_w, running_mean, running_m2, sigma0, centers, sigmas, log_weights):
                 buf.extend(section)
         i32(len(state["abmd"]))
@@ -251,7 +262,7 @@ class BiasStateMerger:
         buf += struct.pack("<iii", state["n_external"], state["n_linear"], state["n_wall"])
         i32(len(state["opes_expanded"]))
         for log_z, num_updates in state["opes_expanded"]:
-            buf += struct.pack("<di", log_z, num_updates)
+            buf += struct.pack("<dq", log_z, num_updates)
         i32(len(state["ext_lag"]))
         for initialized, s, p in state["ext_lag"]:
             i32(initialized)
@@ -265,10 +276,11 @@ class BiasStateMerger:
         for lam in state["maxent"]:
             buf.extend(lam)
         i32(len(state["multithermal"]))
-        for delta_f, rct, counter in state["multithermal"]:
+        for delta_f, rct, counter, observation in state["multithermal"]:
             i32(len(delta_f) // 8)
             buf.extend(delta_f)
             buf += struct.pack("<dd", rct, counter)
+            buf.extend(observation)
         return bytes(buf)
 
     @staticmethod
@@ -351,10 +363,10 @@ class MultiGPUManager:
             platform, props = MultiGPUManager.multi_device_platform([0, 1])
             ctx = mm.Context(system, integrator, platform, props)
 
-        OpenMM distributes non-bonded work across the listed devices natively.
-        GluedForce runs on the primary (first) device — no code changes needed.
-        The platform must be "CUDA" (OpenCL does not support multi-device natively
-        in the same context).
+        OpenMM distributes non-bonded work across the listed devices.
+        GluedForce runs on the primary (first) device with no code changes.
+        Requires the "CUDA" platform (OpenCL does not support multiple devices
+        in one context).
 
         Parameters
         ----------
@@ -372,8 +384,8 @@ class MultiGPUManager:
             platform = mm.Platform.getPlatformByName("CUDA")
         except Exception as exc:
             raise RuntimeError(
-                "CUDA platform not available — cannot create multi-GPU context. "
-                "Install openmm with CUDA support."
+                "CUDA platform not available; cannot create multi-GPU context. "
+                "Install OpenMM with CUDA support."
             ) from exc
 
         props = {"DeviceIndex": ",".join(str(d) for d in devices)}
@@ -450,34 +462,46 @@ _SHARED_SECTIONS = {
     _BIAS_OPES_MULTITHERMAL: ("multithermal", True),
 }
 
+# Fields of an OPES entry (see BiasStateMerger.parse) that measure the CV fluctuations of
+# one walker when sigma is adaptive: numSamples, runningMean, runningM2, sigma0.
+_OPES_WALKER_FIELDS = (2, 6, 7, 8)
+
 
 class MultiWalkerPool:
     """
     Several walkers (Contexts) sharing one bias, optionally with replica
     exchange between groups.
 
-    Every walker has its own Context and its own GluedForce built from the same
-    definition. ``walker_groups[g]`` lists the walkers that run on one device;
-    groups step concurrently on worker threads, walkers within a group step in
-    turn. ``bias_index`` selects the shared bias (in ``addBias`` order); all
-    other biases keep a private per-walker history.
+    Every walker has its own Context and its own GluedForce. The shared bias must
+    be defined identically in all of them. ``walker_groups[g]`` lists the walkers that run on one device;
+    groups step concurrently on worker threads, while walkers within a group
+    step in turn. ``bias_index`` selects the shared bias (in ``addBias`` order);
+    all other biases keep a private per-walker history.
 
-    How the shared bias is kept consistent depends on its type:
+    Sharing depends on the bias type:
 
-    * **MetaD / PBMetaD** — hills are additive, so each walker deposits into its
-      own grid and every ``sync_interval`` steps the increments accumulated by
-      all walkers since the previous merge are summed and written back to every
-      walker. Between merges a walker does not yet see the others' newest hills,
-      so choose ``sync_interval`` around the deposition pace.
-    * **OPES / OPES-expanded / multithermal** — the state is a compressed kernel
-      table with running statistics that cannot be merged after the fact. The
-      walkers therefore advance one MD step at a time in a fixed order, each
-      starting from the state the previous walker left, and ``sync_interval``
+    * **MetaD / PBMetaD**: hills are additive. Each walker deposits into its own
+      grid, and every ``sync_interval`` steps the pool sums the increments
+      accumulated since the previous merge and writes the result to every
+      walker. Between merges a walker does not see the others' newest hills, so
+      choose ``sync_interval`` near the deposition pace.
+    * **OPES / OPES-expanded / multithermal**: the state is a compressed OPES
+      kernel table with running statistics that cannot be merged afterwards.
+      Walkers therefore advance one step at a time in a fixed order, each
+      starting from the state left by the previous walker, and ``sync_interval``
       only switches sharing on (> 0) or off (0). This is exact but serial: it
-      costs a checkpoint transfer per walker step and no concurrency.
+      costs one checkpoint transfer per walker step with no concurrency. With
+      adaptive sigma, each walker tracks CV fluctuations along its own
+      trajectory, as in PLUMED; only OPES kernels and weights are shared.
 
-    ``sync_interval=0`` leaves every walker's bias independent, which is what
-    you want for H-REUS windows that only exchange configurations.
+    ``sync_interval=0`` leaves every walker's bias independent, as needed for
+    H-REUS windows that only exchange configurations.
+
+    Restarting: save :meth:`get_bias_state` and pass it to
+    :meth:`set_bias_state` on the new pool. Do not call ``force.setBiasState``
+    on a walker of an existing pool: hills loaded that way would be treated as
+    new and added once per walker. ``run`` refuses to start if a walker's shared
+    bias changed outside the pool.
 
     Parameters
     ----------
@@ -489,17 +513,19 @@ class MultiWalkerPool:
     sync_interval : int
         Steps between grid merges (MetaD/PBMetaD); 0 disables sharing.
     sync_mode : str
-        "additive" (default) merges grid increments; "broadcast" copies group 0's
-        grid to everyone instead.
+        "additive" (default) merges grid increments; "broadcast" copies the
+        grid of the first walker of group 0 to every walker instead.
     re_mode : str or None
-        "H-REUS" or "T-REMD" to also attempt exchanges between the first walker
-        of each group every ``re_interval`` steps. See :class:`ReplicaExchange`.
+        "H-REUS" or "T-REMD" to attempt exchanges between the first walker of
+        each group and that of a neighbouring group. See :class:`ReplicaExchange`.
+    re_interval : int
+        Steps between exchange attempts (default 500).
     kT, temperatures, bias_force_group, seed
-        As for :class:`ReplicaExchange`. ``bias_force_group`` is accepted for
-        backward compatibility; the acceptance test uses complete energies.
+        As for :class:`ReplicaExchange`, including the check that integrators
+        and barostats run at these temperatures. ``bias_force_group`` is
+        accepted for backward compatibility; the acceptance test uses complete
+        energies.
     """
-
-    _GAS_CONSTANT = 8.314462618e-3   # kJ mol⁻¹ K⁻¹
 
     def __init__(
         self,
@@ -520,8 +546,9 @@ class MultiWalkerPool:
         for g, (wg, fg) in enumerate(zip(walker_groups, force_groups)):
             if len(wg) != len(fg) or not wg:
                 raise ValueError(f"Group {g}: needs one force per walker and at least one walker")
-        if not isinstance(sync_interval, int) or sync_interval < 0:
-            raise ValueError("sync_interval must be a nonnegative integer")
+        if len({id(ctx) for wg in walker_groups for ctx in wg}) != sum(map(len, walker_groups)):
+            raise ValueError("every walker needs its own Context")
+        sync_interval = self._count(sync_interval, "sync_interval")
         if sync_mode not in ("additive", "broadcast"):
             raise ValueError("sync_mode must be 'additive' or 'broadcast'")
 
@@ -533,8 +560,7 @@ class MultiWalkerPool:
         self._sync_interval = sync_interval
         self._sync_mode = sync_mode
         self._re_mode = re_mode.upper() if re_mode else None
-        self._re_interval = re_interval
-        self._temperatures = list(temperatures) if temperatures else []
+        self._re_interval = 0
         self._rng = random.Random(seed)
         self._elapsed = 0   # MD steps run through this pool so far
 
@@ -543,22 +569,11 @@ class MultiWalkerPool:
         self._pair_attempts: Dict[Tuple[int, int], int] = defaultdict(int)
         self._pair_accepted: Dict[Tuple[int, int], int] = defaultdict(int)
 
-        if self._re_mode == "H-REUS":
-            if kT is None or not math.isfinite(kT) or kT <= 0:
-                raise ValueError("H-REUS requires a positive kT")
-            self._betas = [1.0 / kT] * len(self._groups)
-        elif self._re_mode == "T-REMD":
-            if len(self._temperatures) != len(self._groups):
-                raise ValueError("T-REMD requires one temperature per group")
-            if any(not math.isfinite(t) or t <= 0 for t in self._temperatures):
-                raise ValueError("replica temperatures must be finite and positive")
-            self._betas = [1.0 / (self._GAS_CONSTANT * T) for T in self._temperatures]
-        elif self._re_mode is None:
-            self._betas = []
-        else:
-            raise ValueError(f"Unknown re_mode '{re_mode}'; use 'H-REUS', 'T-REMD', or None")
-        if self._re_mode is not None and (not isinstance(re_interval, int) or re_interval <= 0):
-            raise ValueError("re_interval must be a positive integer")
+        self._betas = []
+        if self._re_mode is not None:
+            self._re_interval = self._count(re_interval, "re_interval", minimum=1)
+            self._betas = exchange_betas([wg[0] for wg in self._groups], self._re_mode,
+                                         kT, temperatures)
 
         # Groups on distinct devices step concurrently: Integrator.step() releases
         # the GIL during the GPU computation.
@@ -568,6 +583,17 @@ class MultiWalkerPool:
                 max_workers=len(self._groups), thread_name_prefix="glued-walker-group")
 
         self._setup_sharing()
+
+    @staticmethod
+    def _count(value, name, minimum=0):
+        """``value`` as an int (numpy integers are fine, floats are not)."""
+        try:
+            value = operator.index(value)
+        except TypeError:
+            value = minimum - 1
+        if value < minimum:
+            raise ValueError(f"{name} must be an integer of at least {minimum}")
+        return value
 
     # ------------------------------------------------------------------
     # Shared-state plumbing
@@ -587,6 +613,9 @@ class MultiWalkerPool:
             raise ValueError("the shared bias must be MetaD, PBMetaD, OPES, "
                              "OPES-expanded or multithermal")
         self._section, self._ordered = _SHARED_SECTIONS[btype]
+        # Adaptive OPES is marked by a nonpositive sigma: params = [kT, gamma, sigma_0, ...].
+        self._walker_fields = (_OPES_WALKER_FIELDS
+                               if btype == _BIAS_OPES and reference[2][2] <= 0 else ())
         # Position of the shared bias within its section (biases of one type
         # are stored together, in registration order).
         self._local = sum(self._walkers[0][1].getBiasParameters(i)[0] == btype
@@ -594,12 +623,12 @@ class MultiWalkerPool:
 
         # Walkers may differ in their other biases (e.g. H-REUS windows), but
         # the shared bias must start out identical everywhere.
-        states = [self._state(ctx, force) for ctx, force in self._walkers]
-        if any(self._selected(s) != self._selected(states[0]) for s in states):
+        self._entries = self._read_entries()
+        if not self._all_equal(self._entries):
             raise ValueError("walkers must start from the same shared bias state")
-        # For grids: the entry each walker last received (increments are measured
+        # For grids: the entry every walker last received (increments are measured
         # against it). For ordered biases: the single live state.
-        self._shared = self._selected(states[0])
+        self._shared = self._entries[0]
 
     @staticmethod
     def _state(ctx, force) -> dict:
@@ -608,11 +637,103 @@ class MultiWalkerPool:
     def _selected(self, state: dict):
         return state[self._section][self._local]
 
+    def _read_entries(self) -> list:
+        """The shared bias as each walker holds it now."""
+        return [self._selected(self._state(ctx, force)) for ctx, force in self._walkers]
+
+    def _combine(self, shared, own):
+        """``shared`` with the statistics that belong to a single walker taken from ``own``."""
+        if not self._walker_fields:
+            return shared
+        return tuple(own[i] if i in self._walker_fields else shared[i]
+                     for i in range(len(shared)))
+
+    def _all_equal(self, entries) -> bool:
+        return all(self._combine(entry, entries[0]) == entries[0] for entry in entries)
+
     def _write_selected(self, entry, ctx, force):
         """Replace only the shared bias in a walker; its other biases stay as they are."""
         state = self._state(ctx, force)
-        state[self._section][self._local] = entry
+        state[self._section][self._local] = self._combine(entry, self._selected(state))
         force.setBiasState(BiasStateMerger.pack(state), ctx)
+
+    def _require_unchanged(self):
+        """Refuse to continue if somebody else modified the shared bias since the last run."""
+        if self._read_entries() != self._entries:
+            raise ValueError(
+                "the shared bias of a walker was changed outside the pool (setBiasState on "
+                "a walker, or steps not taken through pool.run). Load a saved bias with "
+                "pool.set_bias_state(); for hills deposited outside run(), call pool.merge() "
+                "first (MetaD and PBMetaD only).")
+
+    # ------------------------------------------------------------------
+    # Saving, restoring and merging the bias
+    # ------------------------------------------------------------------
+
+    def _require_sharing(self):
+        if not self._sharing:
+            raise ValueError("bias sharing is disabled for this pool")
+
+    def merge(self):
+        """Give every walker all hills deposited so far.
+
+        ``run`` merges MetaD/PBMetaD grids at multiples of ``sync_interval`` only;
+        call this to include the hills since the last multiple, e.g. before reading
+        the bias. OPES-type biases are always up to date.
+        """
+        self._require_sharing()
+        if not self._ordered:
+            self._sync_bias()
+        else:
+            self._require_unchanged()
+
+    def get_bias_state(self) -> List[bytes]:
+        """Checkpoint of the pool: one ``getBiasState`` blob per walker (group by group).
+
+        Outstanding hills are merged first, so every blob holds the complete shared
+        bias. Pass the list to :meth:`set_bias_state`.
+        """
+        if self._sharing:
+            self.merge()
+        return [force.getBiasState(ctx) for ctx, force in self._walkers]
+
+    def set_bias_state(self, state):
+        """Load a saved bias into all walkers.
+
+        ``state`` is either the list returned by :meth:`get_bias_state`, which restores
+        every bias of every walker, or a single blob from ``getBiasState`` of a force
+        defined like the first walker's (for example of a single-walker run). From a
+        single blob only the shared bias is taken; the walkers' other biases stay as
+        they are.
+        """
+        if isinstance(state, (bytes, bytearray)):
+            self._require_sharing()
+            saved = BiasStateMerger.parse(bytes(state), self._walkers[0][1])
+            if saved["config_hash"] != self._state(*self._walkers[0])["config_hash"]:
+                raise ValueError("the saved state comes from a force that is defined "
+                                 "differently from the first walker's")
+            for ctx, force in self._walkers:
+                own = self._state(ctx, force)
+                own[self._section][self._local] = self._selected(saved)
+                force.setBiasState(BiasStateMerger.pack(own), ctx)
+            self._shared = self._selected(saved)
+            self._entries = self._read_entries()
+            return
+        blobs = list(state)
+        if len(blobs) != len(self._walkers):
+            raise ValueError(f"expected one blob per walker ({len(self._walkers)}), "
+                             f"got {len(blobs)}")
+        if self._sharing:
+            entries = [self._selected(BiasStateMerger.parse(blob, force))
+                       for blob, (_, force) in zip(blobs, self._walkers)]
+            if not self._all_equal(entries):
+                raise ValueError("the blobs hold different versions of the shared bias; "
+                                 "save them with pool.get_bias_state()")
+            self._shared = entries[0]
+        for blob, (ctx, force) in zip(blobs, self._walkers):
+            force.setBiasState(blob, ctx)
+        if self._sharing:
+            self._entries = self._read_entries()
 
     # ------------------------------------------------------------------
     # Run
@@ -620,18 +741,18 @@ class MultiWalkerPool:
 
     def run(self, n_steps: int, steps_per_sync: Optional[int] = None):
         """
-        Advance all walkers by ``n_steps`` MD steps.
+        Advance all walkers by ``n_steps`` steps.
 
-        Merges and exchange attempts fall on absolute multiples of their
-        intervals counted from the pool's creation, so repeated short calls
-        keep the same schedule as one long call. ``steps_per_sync`` overrides
-        ``sync_interval`` for this call.
+        Merges and exchange attempts occur at multiples of their intervals
+        counted from pool creation, so repeated short calls keep the same
+        schedule as one long call. ``steps_per_sync`` overrides
+        ``sync_interval`` for this call. Hills deposited after the last multiple
+        stay with their walker until the next merge; call :meth:`merge` to share
+        them immediately.
         """
-        if not isinstance(n_steps, int) or n_steps < 0:
-            raise ValueError("n_steps must be a nonnegative integer")
-        sync_every = self._sync_interval if steps_per_sync is None else steps_per_sync
-        if not isinstance(sync_every, int) or sync_every < 0:
-            raise ValueError("steps_per_sync must be a nonnegative integer")
+        n_steps = self._count(n_steps, "n_steps")
+        sync_every = (self._sync_interval if steps_per_sync is None
+                      else self._count(steps_per_sync, "steps_per_sync"))
         if bool(sync_every) != self._sharing:
             raise ValueError("bias sharing cannot be switched on or off after construction")
         merges = sync_every if (self._sharing and not self._ordered) else 0
@@ -640,6 +761,8 @@ class MultiWalkerPool:
         def next_multiple(interval):
             return (self._elapsed // interval + 1) * interval
 
+        if self._sharing:
+            self._require_unchanged()
         end = self._elapsed + n_steps
         while self._elapsed < end:
             deadline = end
@@ -653,6 +776,8 @@ class MultiWalkerPool:
                 self._sync_bias()
             if exchanges and self._elapsed % exchanges == 0:
                 self._attempt_re_swaps()
+        if self._sharing:
+            self._entries = self._read_entries()
 
     def _step_all(self, n: int):
         if self._sharing and self._ordered:
@@ -698,7 +823,7 @@ class MultiWalkerPool:
 
     def _sync_bias(self):
         """Merge every walker's grid increments and give all walkers the result."""
-        entries = [self._selected(self._state(ctx, force)) for ctx, force in self._walkers]
+        entries = self._read_entries()
         if self._sync_mode == "broadcast":
             merged = entries[0]
         else:
@@ -715,11 +840,11 @@ class MultiWalkerPool:
         for ctx, force in self._walkers:
             self._write_selected(entry, ctx, force)
         self._shared = entry
+        self._entries = self._read_entries()
 
     def sync_bias_state_from(self, source_group: int):
-        """Replace every walker's shared bias with group ``source_group``'s copy."""
-        if not self._sharing:
-            raise ValueError("bias sharing is disabled for this pool")
+        """Replace every walker's shared bias with that of the first walker of ``source_group``."""
+        self._require_sharing()
         ctx, force = self._groups[source_group][0], self._forces[source_group][0]
         self._broadcast(self._selected(self._state(ctx, force)))
 
@@ -738,38 +863,14 @@ class MultiWalkerPool:
             self._attempt_swap(i, i + 1)
 
     def _attempt_swap(self, i: int, j: int):
-        ctx_i = self._groups[i][0]
-        ctx_j = self._groups[j][0]
-        beta_i, beta_j = self._betas[i], self._betas[j]
-
-        si = ctx_i.getState(getPositions=True, getVelocities=True, getEnergy=True)
-        sj = ctx_j.getState(getPositions=True, getVelocities=True, getEnergy=True)
-        x_i = si.getPositions(asNumpy=True)
-        x_j = sj.getPositions(asNumpy=True)
-        v_i = si.getVelocities(asNumpy=True)
-        v_j = sj.getVelocities(asNumpy=True)
-        # Box vectors travel with the configuration (they differ under NPT).
-        box_i = si.getPeriodicBoxVectors()
-        box_j = sj.getPeriodicBoxVectors()
-
-        delta = exchange_log_acceptance(ctx_i, ctx_j, si, sj, beta_i, beta_j)
-        scale = math.sqrt(beta_j / beta_i)   # velocity rescaling between temperatures
-        v_i_new, v_j_new = v_j * scale, v_i / scale
-
+        accepted = attempt_exchange(self._groups[i][0], self._groups[j][0],
+                                    self._betas[i], self._betas[j], self._rng)
         key = (min(i, j), max(i, j))
-        self._pair_attempts[key] += 1
         self._re_attempts += 1
-
-        accepted = delta >= 0.0 or self._rng.random() < math.exp(delta)
+        self._pair_attempts[key] += 1
         if accepted:
             self._re_accepted += 1
             self._pair_accepted[key] += 1
-            ctx_i.setPeriodicBoxVectors(*box_j)
-            ctx_i.setPositions(x_j)
-            ctx_i.setVelocities(v_i_new)
-            ctx_j.setPeriodicBoxVectors(*box_i)
-            ctx_j.setPositions(x_i)
-            ctx_j.setVelocities(v_j_new)
         return accepted
 
     # ------------------------------------------------------------------

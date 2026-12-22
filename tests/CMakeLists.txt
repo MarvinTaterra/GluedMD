@@ -14,9 +14,7 @@ endforeach()
 add_test(NAME pytest_suite COMMAND ${GLUED_TEST_RUNNER})
 set_tests_properties(pytest_suite PROPERTIES TIMEOUT 900)
 
-# Additional numerical checks live in main() and cannot be collected by pytest.
-foreach(script test_api_smoke test_cv_energy test_cv_energy_vsite test_bias_multithermal)
-    add_test(NAME ${script} COMMAND ${GLUED_TEST_RUNNER}
-        --script "${CMAKE_CURRENT_SOURCE_DIR}/${script}.py")
-    set_tests_properties(${script} PROPERTIES TIMEOUT 300)
-endforeach()
+# A script, not a pytest module: every platform including the Reference stub.
+add_test(NAME test_api_smoke COMMAND ${GLUED_TEST_RUNNER}
+    --script "${CMAKE_CURRENT_SOURCE_DIR}/test_api_smoke.py")
+set_tests_properties(test_api_smoke PROPERTIES TIMEOUT 300)

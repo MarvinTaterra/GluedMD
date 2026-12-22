@@ -9,23 +9,18 @@ Verifies getBiasState() / setBiasState() round-trips for every stateful bias:
   ExtLag (smoke) — s + p              (full suite in test_bias_ext_lagrangian.py)
   Combined       — all stateful biases in one GluedForce
 
-Also verifies the binary header: magic 'GPUS' + little-endian int32 version=1.
+Also verifies the binary header: magic 'GPUS' + little-endian int32 version=3.
 """
 import sys, math, struct
+import pytest
 import openmm as mm
 from openmm.unit import kilojoules_per_mole
 import gluedplugin as gp
+import gpu_platform
 
 # ── Platform ──────────────────────────────────────────────────────────────
-def _get_platform():
-    for name in ("CUDA", "OpenCL", "CPU"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except Exception:
-            continue
-    raise RuntimeError("no OpenMM platform found")
 
-PLAT = _get_platform()
+PLAT = gpu_platform.require()
 print(f"Platform: {PLAT.getName()}", flush=True)
 
 # ── Shared constants ──────────────────────────────────────────────────────
@@ -64,7 +59,7 @@ def _pos_cv(f, atom):
 # ══════════════════════════════════════════════════════════════════════════
 
 def test_magic_version_header():
-    """getBiasState() blob starts with 'GPUS' + version=1."""
+    """getBiasState() blob starts with 'GPUS' and the format version."""
     f = gp.GluedForce()
     _dist_cv(f)
     f.addBias(gp.GluedForce.BIAS_HARMONIC, _vi(0), _vd(10.0, 1.0), _vi())
@@ -74,7 +69,7 @@ def test_magic_version_header():
     assert len(blob) >= 8, f"blob too short: {len(blob)} bytes"
     assert blob[:4] == b'GPUS', f"wrong magic: {blob[:4]!r}"
     version = struct.unpack_from('<i', blob, 4)[0]
-    assert version == 2, f"expected version=2, got {version}"
+    assert version == 3, f"expected version=3, got {version}"
     print(f"  test_magic_version_header: OK  ({len(blob)} bytes, version={version})")
 
 
@@ -236,19 +231,26 @@ def test_eds_smoke_round_trip():
     target = 0.8
     f_a = gp.GluedForce()
     idx = _dist_cv(f_a)
+    # pace = 10: the coupling is updated from the CV mean and variance over ten
+    # steps. The CV must fluctuate for the variance (and hence the update) to be
+    # non-zero, so it alternates around cv_val; with a constant CV, or pace = 1,
+    # lambda stays 0 and the round trip below would compare 0 with 0.
     f_a.addBias(gp.GluedForce.BIAS_EDS, _vi(idx),
-                _vd(target, 10.0), _vi(1, 20))
+                _vd(target, 10.0), _vi(10))
     ctx_a = _make_1d_ctx(f_a, cv_val)
-    for _ in range(30):
+    for i in range(40):
         ctx_a.getIntegrator().step(1)
-        ctx_a.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(cv_val, 0, 0), mm.Vec3(50, 50, 50)])
+        jitter = 0.05 if i % 2 == 0 else -0.05
+        ctx_a.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(cv_val + jitter, 0, 0), mm.Vec3(50, 50, 50)])
+    ctx_a.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(cv_val, 0, 0), mm.Vec3(50, 50, 50)])
     E_a = _get_E(ctx_a)
+    assert abs(E_a) > 1e-6, f"EDS coupling never moved (E_a={E_a}); the round trip would be vacuous"
     blob = f_a.getBiasState()
 
     f_b = gp.GluedForce()
     idx2 = _dist_cv(f_b)
     f_b.addBias(gp.GluedForce.BIAS_EDS, _vi(idx2),
-                _vd(target, 10.0), _vi(1, 20))
+                _vd(target, 10.0), _vi(10))
     ctx_b = _make_1d_ctx(f_b, cv_val)
     f_b.setBiasState(blob)
     ctx_b.setPositions([mm.Vec3(0, 0, 0), mm.Vec3(cv_val, 0, 0), mm.Vec3(50, 50, 50)])

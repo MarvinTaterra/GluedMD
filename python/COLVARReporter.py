@@ -1,4 +1,4 @@
-"""COLVAR reporter — writes GluedForce collective variables in COLVAR format.
+"""COLVAR reporter: writes GluedForce collective variables in COLVAR format.
 
 Usage::
 
@@ -11,8 +11,8 @@ Output format::
     #! FIELDS time cv0 cv1 ...
      0.00000  1.23456  2.34567
 
-Time is in picoseconds; CV values are in their native OpenMM units
-(nm for distances, radians for angles/dihedrals, dimensionless for coordination, etc.).
+Time is in picoseconds; CV values use OpenMM units (nm for distances, radians
+for angles and dihedrals, dimensionless for coordination, etc.).
 """
 
 import openmm.unit as unit
@@ -24,19 +24,19 @@ class COLVARReporter:
     Parameters
     ----------
     file : str or file-like
-        Output path or an open file object.  If a string, the file is created
-        (or appended if *append* is True) on the first report call.
+        Output path or open file object. If a string, the file is created
+        (or appended when *append* is True) on the first report call.
     reportInterval : int
-        Number of steps between successive output lines.
+        Steps between output lines.
     force : GluedForce
-        The force whose CVs to log.  Must be added to the System before
-        creating the Context.
+        Force whose CVs to log. Must be added to the System before creating
+        the Context.
     cvNames : list[str] or None
-        Column names for the header line.  Length must equal the number of CV
-        values returned by the force.  Defaults to ``cv0``, ``cv1``, ...
+        Column names for the header line. Length must equal the number of CV
+        values returned by the force. Defaults to ``cv0``, ``cv1``, ...
     append : bool
-        If True and *file* is a string path, open in append mode and assume
-        the header has already been written (skips writing it again).
+        If True and *file* is a string path, open in append mode and write
+        the header only if the file is empty.
     """
 
     def __init__(self, file, reportInterval, force, cvNames=None, append=False):

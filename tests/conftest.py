@@ -1,17 +1,11 @@
-"""pytest configuration for the unit test suite.
-
-Provides a CUDA/OpenCL `platform` fixture. Numerical tests skip when neither
-is available because GLUED's Reference backend is only an empty-force stub.
-"""
+"""pytest configuration for the unit test suite: the CUDA/OpenCL `platform` fixture."""
+import gpu_platform
 import pytest
-import openmm as mm
 
 
 @pytest.fixture(scope="session")
 def platform():
-    for name in ("CUDA", "OpenCL"):
-        try:
-            return mm.Platform.getPlatformByName(name)
-        except mm.OpenMMException:
-            continue
-    pytest.skip("GLUED numerical tests require CUDA or OpenCL")
+    found = gpu_platform.find()
+    if found is None:
+        pytest.skip(gpu_platform.REASON)
+    return found

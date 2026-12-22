@@ -35,6 +35,28 @@ __version__ = "@GLUED_VERSION@"
 # Use OpenMM's vector types so SWIG type-checking works regardless of import order.
 vectori = mm.vectori
 vectord = mm.vectord
+
+
+def _rebuild_glued_force(cls, xml, attributes):
+    """Recreate a (subclass of) GluedForce from its serialized form; see GluedForce.__reduce__."""
+    force = GluedForce.cast(mm.XmlSerializer.deserialize(xml))
+    force.__class__ = cls
+    force.__dict__.update(attributes)
+    return force
+%}
+
+// GluedForce.cast(): the C++ object must have exactly one owner on the Python side.
+// XmlSerializer.deserialize() returns a proxy that owns the object; without the transfer
+// below it would be deleted together with that (usually temporary) proxy.
+%pythonprepend GluedPlugin::GluedForce::cast %{
+    if isinstance(force, GluedForce):
+        return force
+%}
+%pythonappend GluedPlugin::GluedForce::cast %{
+    if val is not None and force.thisown:
+        val.thisown = True
+        force.thisown = False
+        force._cast_result = val      # keeps the object alive for users of the old proxy
 %}
 
 namespace GluedPlugin {
@@ -86,6 +108,7 @@ public:
     };
 
     GluedForce();
+    GluedForce(const GluedPlugin::GluedForce& other);
 
     int addCollectiveVariable(int type, const std::vector<int>& atoms,
                               const std::vector<double>& parameters);
@@ -162,9 +185,17 @@ public:
     std::vector<double> getLastCVValues(OpenMM::Context& context) const;
     double getLastBias(OpenMM::Context& context) const;
 
+    // Kernels deposited so far by an OPES bias, including those merged into others.
+    long long getNumOPESDeposits(OpenMM::Context& context, int biasIndex) const;
+
+    // Call after updateParametersInContext() of another force when a CV_ENERGY is used.
+    void refreshEnergyCV(OpenMM::Context& context) const;
+
     %extend {
         // Returns [zed, rct, nker, neff] for the biasIndex-th OPES bias.
-        // zed=exp(logZ), rct=kT*logZ (convergence indicator), nker=kernel count, neff=effective samples.
+        // zed = sum_uprob/(KDEnorm*nker) (kernel-density normalisation),
+        // rct = kT*log(sum_weights/counter) (c(t) reweighting offset, kJ/mol),
+        // nker = number of compressed kernels, neff = effective sample size.
         std::vector<double> getOPESMetrics(OpenMM::Context& context, int biasIndex) const {
             return self->getOPESMetrics(context, biasIndex);
         }
@@ -245,6 +276,27 @@ public:
         static GluedPlugin::GluedForce* cast(OpenMM::Force* force) {
             return dynamic_cast<GluedPlugin::GluedForce*>(force);
         }
+
+        %pythoncode %{
+    # Copies and pickles go through the serialized form and keep the class and the
+    # attributes of the Python object (glued.Force adds some). openmm.Force offers this
+    # only for its own classes.
+    def __reduce__(self):
+        attributes = {k: v for k, v in self.__dict__.items() if k not in ("this", "_cast_result")}
+        return (_rebuild_glued_force,
+                (self.__class__, mm.XmlSerializer.serialize(self), attributes))
+
+    def __copy__(self):
+        rebuild, arguments = self.__reduce__()
+        return rebuild(*arguments)
+
+    def __deepcopy__(self, memo):
+        import copy
+        rebuild, (cls, xml, attributes) = self.__reduce__()
+        result = rebuild(cls, xml, copy.deepcopy(attributes, memo))
+        memo[id(self)] = result
+        return result
+        %}
     }
 };
 

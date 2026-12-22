@@ -4,8 +4,15 @@
 # Usage:
 #   ./scripts/run_tests.sh              # build + all tests (optional --perf)
 #   ./scripts/run_tests.sh --no-build   # skip cmake (use existing build/)
+#   ./scripts/run_tests.sh --install    # also run "cmake --install build"
 #   ./scripts/run_tests.sh --no-perf    # skip benchmark comparison
 #   ./scripts/run_tests.sh --update-baselines  # write new baseline JSONs
+#
+# The tests run through CTest against the build tree, so nothing is installed
+# and an existing GLUED installation is left alone unless --install is given.
+# (If an older GLUED is installed in the same environment, OpenMM loads its
+# plugins too; uninstall it or point OPENMM_PLUGIN_DIR at a directory without
+# the GLUED plugins before testing a new build.)
 #
 # Requires: conda env 'openmm_env' active (or OPENMM_DIR set manually).
 
@@ -20,6 +27,7 @@ header(){ echo -e "\n${YELLOW}══ $* ══${NC}"; }
 
 # ── Defaults ─────────────────────────────────────────────────────────────────
 DO_BUILD=1
+DO_INSTALL=0
 DO_PERF=0
 UPDATE_BASELINES=0
 THRESHOLD=0.90   # fail if a benchmark drops below 90% of baseline
@@ -27,6 +35,7 @@ THRESHOLD=0.90   # fail if a benchmark drops below 90% of baseline
 for arg in "$@"; do
   case "$arg" in
     --no-build)          DO_BUILD=0 ;;
+    --install)           DO_INSTALL=1 ;;
     --no-perf)           DO_PERF=0 ;;
     --perf)              DO_PERF=1 ;;
     --update-baselines)  UPDATE_BASELINES=1 ;;
@@ -47,36 +56,28 @@ if [[ $DO_BUILD -eq 1 ]]; then
     -DOPENMM_DIR="${OPENMM_DIR:-$CONDA_PREFIX}" \
     -DCMAKE_BUILD_TYPE=Release
   cmake --build build -j"$(nproc)"
-  cmake --install build
   pass "Build complete"
 fi
 
-# ── Smoke test ────────────────────────────────────────────────────────────────
-header "Smoke test"
-if python tests/test_api_smoke.py; then
-  pass "Smoke test"
-else
-  fail "Smoke test"; FAILED=1
+if [[ $DO_INSTALL -eq 1 ]]; then
+  header "Install"
+  cmake --install build
+  pass "Installed"
 fi
 
-# ── Full unit test suite ───────────────────────────────────────────────────────
-header "Unit tests  (tests/)"
-if python -m pytest tests/ -q --tb=short; then
-  pass "Unit tests"
+# ── Tests ─────────────────────────────────────────────────────────────────────
+# CTest loads the libraries and Python modules of build/ directly: the smoke
+# test and the pytest suite (see tests/CMakeLists.txt).
+header "Tests  (CTest, build tree)"
+if ctest --test-dir build --output-on-failure; then
+  pass "Tests"
 else
-  fail "Unit tests"; FAILED=1
+  fail "Tests"; FAILED=1
 fi
-
-# These numerical checks live in main() and are not collected by pytest.
-for script in test_cv_energy.py test_cv_energy_vsite.py test_bias_multithermal.py; do
-  if python "tests/$script"; then
-    pass "$script"
-  else
-    fail "$script"; FAILED=1
-  fi
-done
 
 # ── Benchmarks ────────────────────────────────────────────────────────────────
+# The benchmarks import the installed modules: use --install (or an existing
+# installation of this build) together with --perf.
 if [[ $DO_PERF -eq 1 && ! -d benchmarks ]]; then
   fail "benchmarks/ is not included in this checkout"; exit 1
 fi

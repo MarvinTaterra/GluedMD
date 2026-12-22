@@ -29,6 +29,13 @@ protected:
     }
 };
 
+// OpenMM's plugin loader looks up "registerPlatforms" with dlsym() on every
+// plugin it loads. Without a definition here the lookup falls through to the
+// platform library this plugin links against and registers that platform a
+// second time (two "CUDA" entries in Platform::getPlatform()).
+extern "C" OPENMM_EXPORT_GLUED void registerPlatforms() {
+}
+
 extern "C" OPENMM_EXPORT_GLUED void registerKernelFactories() {
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& platform = Platform::getPlatform(i);
